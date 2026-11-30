@@ -174,10 +174,17 @@ jobs:
           if [ -n "$head_branch" ] && [ "$SCAN_BRANCH" = "$head_branch" ]; then
             head_flags=(--default-branch)
           fi
-          # GITHUB_REF and GITHUB_SHA describe the caller run, not the scanned
-          # commit. Without a branch ref the CLI does not mark the scan as a
-          # default-branch scan on its own; only --default-branch above does.
-          # The time limit leaves room for the verdict and the summary.
+          # Two variables of the workflow run are replaced, for the CLI only.
+          #
+          # GITHUB_REF: when it names the default branch, the CLI marks the scan
+          # as a default-branch scan by itself, even without --default-branch.
+          # A value that is not a branch switches this off, so only the flag
+          # above decides.
+          #
+          # GITHUB_SHA: the commit the workflow run started on. In a release by
+          # tag the run starts on a branch and the tag commit is scanned, so
+          # the two differ, and the CLI would send the author and message of
+          # the wrong commit.
           scan() {
             GITHUB_REF=refs/tags/socket-release-scan GITHUB_SHA="$SCAN_COMMIT" \
             timeout --kill-after=30s 5m socketcli \
