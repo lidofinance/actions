@@ -120,7 +120,7 @@ jobs:
     name: Socket dependency scan
     needs: validate
     # Scans the dependency manifests of the validated commit before the build.
-    # Report-only for now: publish starts whatever the result.
+    # Report-only for now.
     uses: ./.github/workflows/socketdev-release-scan.yml
     with:
       source_sha: ${{ needs.validate.outputs.source_sha }}
@@ -132,8 +132,6 @@ jobs:
   publish:
     name: Build and publish image
     needs: [validate, socket]
-    # The Socket job is report-only: publish does not depend on its result.
-    if: ${{ !cancelled() && needs.validate.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: ${{ needs.validate.outputs.github_environment }}
     outputs:
