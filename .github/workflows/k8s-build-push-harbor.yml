@@ -132,6 +132,8 @@ jobs:
   publish:
     name: Build and publish image
     needs: [validate, socket]
+    # The Socket job is report-only: publish does not depend on its result.
+    if: ${{ !cancelled() && needs.validate.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: ${{ needs.validate.outputs.github_environment }}
     outputs:

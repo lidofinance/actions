@@ -35,7 +35,7 @@ jobs:
   scan:
     name: Socket dependency security
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
-    timeout-minutes: 12
+    timeout-minutes: 15
     continue-on-error: true # report-only for now
     defaults:
       run:
@@ -174,8 +174,13 @@ jobs:
           if [ -n "$head_branch" ] && [ "$SCAN_BRANCH" = "$head_branch" ]; then
             head_flags=(--default-branch)
           fi
+          # GITHUB_REF and GITHUB_SHA describe the caller run, not the scanned
+          # commit. Without a branch ref the CLI does not mark the scan as a
+          # default-branch scan on its own; only --default-branch above does.
+          # The time limit leaves room for the verdict and the summary.
           scan() {
-            socketcli \
+            GITHUB_REF=refs/tags/socket-release-scan GITHUB_SHA="$SCAN_COMMIT" \
+            timeout --kill-after=30s 5m socketcli \
               --repo "$SCAN_REPO" \
               --branch "$SCAN_BRANCH" \
               --commit-sha "$SCAN_COMMIT" \
@@ -192,8 +197,8 @@ jobs:
           status=0
           scan || status=$?
 
-          # Exit 3 without a report: scan again without reachability analysis.
-          if [ "$status" -eq 3 ] && [ ! -s "$RUNNER_TEMP/socket/report.json" ] && [ "${#reach_flags[@]}" -gt 0 ]; then
+          # Exit 3 or a timeout without a report: scan again without reachability analysis.
+          if { [ "$status" -eq 3 ] || [ "$status" -eq 124 ]; } && [ ! -s "$RUNNER_TEMP/socket/report.json" ] && [ "${#reach_flags[@]}" -gt 0 ]; then
             echo '::warning::The first scan attempt produced no report. Scanning again without reachability analysis.'
             touch "$RUNNER_TEMP/socket/reachability-fallback"
             find . -path ./.git -prune -o -name '.socket.facts.json*' -print0 | xargs -0 rm -f --
