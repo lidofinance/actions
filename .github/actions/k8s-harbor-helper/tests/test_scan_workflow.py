@@ -150,7 +150,7 @@ class TrivyScanWorkflowTests(unittest.TestCase):
     def trivy_calls(self) -> list[list[str]]:
         return [call for call in self.docker_calls() if call[0] == "run" and "--detach" not in call]
 
-    def test_scan_pulls_the_image_under_its_registry_name_from_a_temporary_registry(self) -> None:
+    def test_scan_pulls_the_image_by_digest_from_a_temporary_registry(self) -> None:
         result = self.run_scan()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         calls = self.docker_calls()
@@ -160,8 +160,8 @@ class TrivyScanWorkflowTests(unittest.TestCase):
         registry = next(call for call in calls if "--detach" in call)
         self.assertEqual(registry[-1], self.environment["REGISTRY_IMAGE"])
         self.assertEqual(registry[registry.index("--network") + 1], scan_id)
-        self.assertEqual(registry[registry.index("--network-alias") + 1], "registry.example")
-        self.assertEqual(registry[registry.index("--publish") + 1], "127.0.0.1::443")
+        self.assertEqual(registry[registry.index("--network-alias") + 1], "harbor-core")
+        self.assertEqual(registry[registry.index("--publish") + 1], "127.0.0.1::80")
         self.assertIn(["tag", "local-build:123-1", local_ref], calls)
         self.assertIn(["push", "--quiet", local_ref], calls)
         certs_d = "/etc/docker/certs.d/127.0.0.1:5443"
@@ -188,7 +188,7 @@ class TrivyScanWorkflowTests(unittest.TestCase):
         self.assertEqual(download[-4:], [self.environment["TRIVY_IMAGE"], "vex", "repo", "download"])
         self.assertNotIn("--network", download)
         self.assertEqual(scan[scan.index("--network") + 1], scan_id)
-        self.assertEqual(scan[-1], "registry.example/team-example/application@sha256:" + "c" * 64)
+        self.assertEqual(scan[-1], "harbor-core:80/team-example/application@sha256:" + "c" * 64)
         self.assertEqual(scan[scan.index("--image-src") + 1], "remote")
         self.assertEqual(scan[scan.index("--cacert") + 1], "/tls/registry.crt")
         self.assertNotIn("--insecure", scan)
