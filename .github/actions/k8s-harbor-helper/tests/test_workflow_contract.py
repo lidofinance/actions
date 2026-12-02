@@ -242,6 +242,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("--image-src remote", scan)
         self.assertIn('scan_ref="$REMOTE_NAME:scan"', scan)
         self.assertIn("trap cleanup EXIT", scan)
+        self.assertIn("timeout-minutes: 20", scan)
         self.assertIn('"$trivy_dir/cache:/cache"', self.workflow)
         self.assertIn('"$trivy_dir/reports:/reports"', self.workflow)
         self.assertIn('TRIVY_CACHE_DIR=/cache', self.workflow)

@@ -205,6 +205,8 @@ class TrivyScanWorkflowTests(unittest.TestCase):
                 self.assertEqual(result.returncode, returncode, result.stdout + result.stderr)
                 self.assertEqual(len(self.trivy_calls()), trivy_runs)
                 calls = self.docker_calls()
+                logs = ["logs", "--tail", "50", "trivy-scan-123-1"]
+                self.assertEqual(logs in calls, phase != "")
                 self.assertIn(["rm", "--force", "--volumes", "trivy-scan-123-1"], calls)
                 self.assertIn(["network", "rm", "trivy-scan-123-1"], calls)
                 self.assertIn(["rmi", "127.0.0.1:5443/team-example/application:scan"], calls)

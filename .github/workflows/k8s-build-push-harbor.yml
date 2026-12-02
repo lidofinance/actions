@@ -296,6 +296,7 @@ jobs:
         id: trivy-scan
         if: ${{ steps.trivy-config.outcome == 'success' }}
         continue-on-error: ${{ inputs.target == 'dev' }}
+        timeout-minutes: 20
         shell: bash
         env:
           IMAGE_REF: local-build:${{ github.run_id }}-${{ github.run_attempt }}
@@ -320,6 +321,11 @@ jobs:
           certs_d=""
 
           cleanup() {
+            if (( $? != 0 )); then
+              echo "::group::Temporary registry logs"
+              docker logs --tail 50 "$scan_id" 2>&1 || true
+              echo "::endgroup::"
+            fi
             docker rm --force --volumes "$scan_id" >/dev/null 2>&1 || true
             docker network rm "$scan_id" >/dev/null 2>&1 || true
             if [[ -n "$push_ref" ]]; then
