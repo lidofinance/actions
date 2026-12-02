@@ -270,12 +270,10 @@ without an available fix. A JSON report containing all severity levels is stored
 as a workflow artifact for 30 days, and severity counts are written to the job
 summary.
 
-The image is pushed to a temporary registry in an isolated Docker network and
-scanned from there under its registry name, without access to the Docker socket.
-For the push, Docker trusts the temporary registry's certificate through
-`/etc/docker/certs.d` until the step ends. Only
-dedicated cache and report directories under `RUNNER_TEMP/trivy` are mounted
-writable; the trusted VEX configuration is mounted read-only. The image remains loaded in Docker for
+The scanner pulls the image from a temporary local registry, without access to
+the Docker socket. Only dedicated cache and report directories under
+`RUNNER_TEMP/trivy` are mounted writable; the trusted VEX configuration is
+mounted read-only. The image remains loaded in Docker for
 publication without rebuilding. Both reusable workflow jobs use `ubuntu-24.04`.
 
 Trivy uses its standard vulnerability database and applies VEX statements from
