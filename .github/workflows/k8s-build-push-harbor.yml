@@ -299,14 +299,63 @@ jobs:
         shell: bash
         env:
           IMAGE_REF: local-build:${{ github.run_id }}-${{ github.run_attempt }}
+          REGISTRY_IMAGE: docker.io/library/registry@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c  # 3.1.2
+          REMOTE_NAME: ${{ needs.validate.outputs.remote_name }}
           TRIVY_IMAGE: docker.io/aquasec/trivy@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb  # v0.76.2
           VEX_CONFIG: ${{ steps.trivy-config.outputs.vex_config }}
         run: |
           set -euo pipefail
 
           trivy_dir="$RUNNER_TEMP/trivy"
-          mkdir -p "$trivy_dir/cache" "$trivy_dir/reports"
-          docker save --output "$trivy_dir/image.tar" "$IMAGE_REF"
+          tls_dir="$trivy_dir/tls"
+          mkdir -p "$trivy_dir/cache" "$trivy_dir/reports" "$tls_dir"
+
+          # Scan the image under its registry name from a temporary registry
+          # that resolves to the registry hostname only inside its own network.
+          harbor_host="${REMOTE_NAME%%/*}"
+          repository="${REMOTE_NAME#*/}"
+          scan_ref="$REMOTE_NAME:scan"
+          scan_id="trivy-scan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          push_ref=""
+
+          cleanup() {
+            docker rm --force --volumes "$scan_id" >/dev/null 2>&1 || true
+            docker network rm "$scan_id" >/dev/null 2>&1 || true
+            if [[ -n "$push_ref" ]]; then
+              docker rmi "$push_ref" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$tls_dir"
+          }
+          trap cleanup EXIT
+
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj "/CN=$harbor_host" -addext "subjectAltName=DNS:$harbor_host" \
+            -keyout "$tls_dir/tls.key" -out "$tls_dir/tls.crt" 2>/dev/null
+
+          docker network create "$scan_id" >/dev/null
+          docker run --detach --name "$scan_id" \
+            --network "$scan_id" --network-alias "$harbor_host" \
+            --publish 127.0.0.1::443 \
+            --volume "$tls_dir:/tls:ro" \
+            --env REGISTRY_HTTP_ADDR=0.0.0.0:443 \
+            --env REGISTRY_HTTP_TLS_CERTIFICATE=/tls/tls.crt \
+            --env REGISTRY_HTTP_TLS_KEY=/tls/tls.key \
+            "$REGISTRY_IMAGE" >/dev/null
+
+          push_ref="$(docker port "$scan_id" 443/tcp)/$repository:scan"
+          docker tag "$IMAGE_REF" "$push_ref"
+
+          # Wait for the registry to start.
+          for attempt in 1 2 3 4 5; do
+            if docker push --quiet "$push_ref" >/dev/null; then
+              break
+            fi
+            if (( attempt == 5 )); then
+              echo "::error::Could not push the image to the temporary scan registry"
+              exit 1
+            fi
+            sleep "$attempt"
+          done
 
           trivy_args=(
             --rm
@@ -320,9 +369,11 @@ jobs:
           docker run "${trivy_args[@]}" "$TRIVY_IMAGE" vex repo download
 
           docker run "${trivy_args[@]}" \
-            --volume "$trivy_dir/image.tar:/input/image.tar:ro" \
+            --network "$scan_id" \
+            --volume "$tls_dir/tls.crt:/tls/registry.crt:ro" \
             "$TRIVY_IMAGE" image \
-            --input /input/image.tar \
+            --image-src remote \
+            --cacert /tls/registry.crt \
             --vex repo \
             --skip-vex-repo-update \
             --show-suppressed \
@@ -331,7 +382,8 @@ jobs:
             --exit-code 0 \
             --pkg-types os,library \
             --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
-            --scanners vuln
+            --scanners vuln \
+            "$scan_ref"
 
       - name: Remove temporary VEX credentials
         if: ${{ always() && steps.trivy-config.outputs.vex_config != '' }}
