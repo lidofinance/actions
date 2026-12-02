@@ -36,6 +36,9 @@ class TrivyScanWorkflowTests(unittest.TestCase):
                 calls.write(json.dumps(args) + "\\n")
             if args[0] == "port":
                 print("127.0.0.1:5443")
+            if args[0] == "push":
+                certificate = Path(os.environ["FAKE_ETC"], "docker/certs.d/127.0.0.1:5443/ca.crt")
+                assert certificate.read_text() == "test certificate", "push must trust the certificate"
             if args[0] != "run" or "--detach" in args:
                 sys.exit(23 if os.environ.get("FAIL_PHASE") == args[0] else 0)
             phase = "vex" if args[-3:] == ["vex", "repo", "download"] else "scan"
@@ -73,6 +76,27 @@ class TrivyScanWorkflowTests(unittest.TestCase):
         sleep = binary_directory / "sleep"
         sleep.write_text('#!/bin/sh\necho "$1" >> "$SLEEP_CALLS"\n')
         sleep.chmod(0o755)
+        sudo = binary_directory / "sudo"
+        sudo.write_text("#!/usr/bin/env python3\n" + textwrap.dedent('''\
+            import json
+            import os
+            import sys
+            from pathlib import Path
+
+            args = sys.argv[1:]
+            with open(os.environ["SUDO_CALLS"], "a") as calls:
+                calls.write(json.dumps(args) + "\\n")
+            assert args[0] == "-n"
+            args = [arg.replace("/etc/", os.environ["FAKE_ETC"] + "/", 1) for arg in args[1:]]
+            if args[:4] == ["install", "-D", "-m", "0644"]:
+                source, target = Path(args[4]), Path(args[5])
+                target.parent.mkdir(parents=True)
+                target.write_bytes(source.read_bytes())
+                sys.exit(0)
+            os.execvp(args[0], args)
+            '''))
+        sudo.chmod(0o755)
+        self.certs_d = self.root / "etc/docker/certs.d/127.0.0.1:5443"
         self.environment = os.environ | {
             "PATH": f"{binary_directory}{os.pathsep}{os.environ['PATH']}",
             "RUNNER_TEMP": str(self.runner_temp),
@@ -85,6 +109,8 @@ class TrivyScanWorkflowTests(unittest.TestCase):
             "VEX_CONFIG": str(self.config),
             "DOCKER_CALLS": str(self.calls),
             "SLEEP_CALLS": str(self.root / "sleep-calls.txt"),
+            "SUDO_CALLS": str(self.root / "sudo-calls.jsonl"),
+            "FAKE_ETC": str(self.root / "etc"),
             "FAIL_PHASE": "",
             "GITHUB_TOKEN": "unrelated-caller-token-must-not-be-forwarded",
             "EXPECTED_VEX_TOKEN": self.token,
@@ -135,6 +161,13 @@ class TrivyScanWorkflowTests(unittest.TestCase):
         self.assertEqual(registry[registry.index("--publish") + 1], "127.0.0.1::443")
         self.assertIn(["tag", "local-build:123-1", local_ref], calls)
         self.assertIn(["push", "--quiet", local_ref], calls)
+        certs_d = "/etc/docker/certs.d/127.0.0.1:5443"
+        self.assertEqual(
+            [json.loads(line) for line in (self.root / "sudo-calls.jsonl").read_text().splitlines()],
+            [["-n", "install", "-D", "-m", "0644", f"{trivy_dir}/tls/tls.crt", f"{certs_d}/ca.crt"],
+             ["-n", "rm", "-rf", "--", certs_d]],
+        )
+        self.assertFalse(self.certs_d.exists())
 
         download, scan = self.trivy_calls()
         common_mounts = {
@@ -176,6 +209,7 @@ class TrivyScanWorkflowTests(unittest.TestCase):
                 self.assertIn(["network", "rm", "trivy-scan-123-1"], calls)
                 self.assertIn(["rmi", "127.0.0.1:5443/team-example/application:scan"], calls)
                 self.assertFalse((self.runner_temp / "trivy/tls").exists())
+                self.assertFalse(self.certs_d.exists())
 
     def test_vex_token_is_read_from_config_without_global_token_or_secret_arguments(self) -> None:
         result = self.run_scan()
