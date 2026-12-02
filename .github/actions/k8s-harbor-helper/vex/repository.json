@@ -2,7 +2,7 @@
   "repositories": [
     {
       "name": "internal",
-      "url": "https://github.com/lidofinance/vex",
+      "url": "https://raw.githubusercontent.com/lidofinance/vex/test-sandbox-image-scope",
       "enabled": true
     },
     {
