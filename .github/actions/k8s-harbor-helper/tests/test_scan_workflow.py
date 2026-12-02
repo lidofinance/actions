@@ -162,10 +162,15 @@ class TrivyScanWorkflowTests(unittest.TestCase):
         self.assertFalse(self.config.exists())
 
     def test_temporary_registry_is_removed_after_success_and_failure(self) -> None:
-        for phase in ("", "push", "vex", "scan"):
+        for phase, returncode, trivy_runs in (("", 0, 2), ("push", 1, 0), ("vex", 23, 1), ("scan", 23, 2)):
             with self.subTest(phase=phase):
                 self.calls.write_text("")
-                self.run_scan(FAIL_PHASE=phase)
+                self.environment["VEX_CONFIG"] = prepare_trivy({
+                    "RUNNER_TEMP": str(self.runner_temp), "VEX_REPO_TOKEN": self.token,
+                })["vex_config"]
+                result = self.run_scan(FAIL_PHASE=phase)
+                self.assertEqual(result.returncode, returncode, result.stdout + result.stderr)
+                self.assertEqual(len(self.trivy_calls()), trivy_runs)
                 calls = self.docker_calls()
                 self.assertIn(["rm", "--force", "--volumes", "trivy-scan-123-1"], calls)
                 self.assertIn(["network", "rm", "trivy-scan-123-1"], calls)
