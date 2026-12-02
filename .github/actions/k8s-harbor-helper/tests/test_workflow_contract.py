@@ -240,7 +240,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn('--network-alias "$harbor_host"', scan)
         self.assertIn("--publish 127.0.0.1::443", scan)
         self.assertIn("--image-src remote", scan)
-        self.assertIn('scan_ref="$REMOTE_NAME:scan"', scan)
+        self.assertIn('scan_ref="$REMOTE_NAME@$digest"', scan)
         self.assertIn("trap cleanup EXIT", scan)
         self.assertIn("timeout-minutes: 20", scan)
         self.assertIn('"$trivy_dir/cache:/cache"', self.workflow)

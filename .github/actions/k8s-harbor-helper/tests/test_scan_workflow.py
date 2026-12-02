@@ -36,6 +36,9 @@ class TrivyScanWorkflowTests(unittest.TestCase):
                 calls.write(json.dumps(args) + "\\n")
             if args[0] == "port":
                 print("127.0.0.1:5443")
+            if args[:2] == ["image", "inspect"] and os.environ.get("FAIL_PHASE") != "digest":
+                print("local-build@sha256:" + "d" * 64)
+                print("127.0.0.1:5443/team-example/application@sha256:" + "c" * 64)
             if args[0] == "push":
                 certificate = Path(os.environ["FAKE_ETC"], "docker/certs.d/127.0.0.1:5443/ca.crt")
                 assert certificate.read_text() == "test certificate", "push must trust the certificate"
@@ -185,7 +188,7 @@ class TrivyScanWorkflowTests(unittest.TestCase):
         self.assertEqual(download[-4:], [self.environment["TRIVY_IMAGE"], "vex", "repo", "download"])
         self.assertNotIn("--network", download)
         self.assertEqual(scan[scan.index("--network") + 1], scan_id)
-        self.assertEqual(scan[-1], "registry.example/team-example/application:scan")
+        self.assertEqual(scan[-1], "registry.example/team-example/application@sha256:" + "c" * 64)
         self.assertEqual(scan[scan.index("--image-src") + 1], "remote")
         self.assertEqual(scan[scan.index("--cacert") + 1], "/tls/registry.crt")
         self.assertNotIn("--insecure", scan)
@@ -228,6 +231,13 @@ class TrivyScanWorkflowTests(unittest.TestCase):
         self.assertEqual(self.trivy_calls(), [])
         self.assertFalse(self.config.exists())
         self.assertFalse((self.runner_temp / "trivy/reports/trivy-report.json").exists())
+
+    def test_missing_digest_does_not_start_trivy(self) -> None:
+        result = self.run_scan(FAIL_PHASE="digest")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Could not find the digest of the pushed image", result.stdout)
+        self.assertEqual(self.trivy_calls(), [])
+        self.assertFalse(self.certs_d.exists())
 
     def test_failed_vex_download_does_not_start_image_scan(self) -> None:
         result = self.run_scan(FAIL_PHASE="vex")

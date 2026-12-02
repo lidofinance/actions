@@ -311,11 +311,10 @@ jobs:
           tls_dir="$trivy_dir/tls"
           mkdir -p "$trivy_dir/cache" "$trivy_dir/reports" "$tls_dir"
 
-          # Scan the image under its registry name from a temporary registry
-          # that resolves to the registry hostname only inside its own network.
+          # Serve the image to the scanner from a temporary registry
+          # in an isolated network.
           harbor_host="${REMOTE_NAME%%/*}"
           repository="${REMOTE_NAME#*/}"
-          scan_ref="$REMOTE_NAME:scan"
           scan_id="trivy-scan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           push_ref=""
           certs_d=""
@@ -370,6 +369,19 @@ jobs:
             fi
             sleep "$attempt"
           done
+
+          # Scan exactly the pushed image.
+          digest=""
+          while read -r repo_digest; do
+            if [[ "$repo_digest" == "$registry/$repository@sha256:"* ]]; then
+              digest="${repo_digest#*@}"
+            fi
+          done < <(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$push_ref")
+          if [[ -z "$digest" ]]; then
+            echo "::error::Could not find the digest of the pushed image"
+            exit 1
+          fi
+          scan_ref="$REMOTE_NAME@$digest"
 
           trivy_args=(
             --rm
