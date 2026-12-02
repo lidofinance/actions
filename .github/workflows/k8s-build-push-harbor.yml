@@ -312,8 +312,8 @@ jobs:
           mkdir -p "$trivy_dir/cache" "$trivy_dir/reports" "$tls_dir"
 
           # Serve the image to the scanner from a temporary registry
-          # in an isolated network.
-          harbor_host="${REMOTE_NAME%%/*}"
+          # in an isolated network, under the name Harbor's scanner uses.
+          scan_host="harbor-core"
           repository="${REMOTE_NAME#*/}"
           scan_id="trivy-scan-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           push_ref=""
@@ -338,20 +338,20 @@ jobs:
           trap cleanup EXIT
 
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
-            -subj "/CN=$harbor_host" -addext "subjectAltName=DNS:$harbor_host,IP:127.0.0.1" \
+            -subj "/CN=$scan_host" -addext "subjectAltName=DNS:$scan_host,IP:127.0.0.1" \
             -keyout "$tls_dir/tls.key" -out "$tls_dir/tls.crt" 2>/dev/null
 
           docker network create "$scan_id" >/dev/null
           docker run --detach --name "$scan_id" \
-            --network "$scan_id" --network-alias "$harbor_host" \
-            --publish 127.0.0.1::443 \
+            --network "$scan_id" --network-alias "$scan_host" \
+            --publish 127.0.0.1::80 \
             --volume "$tls_dir:/tls:ro" \
-            --env REGISTRY_HTTP_ADDR=0.0.0.0:443 \
+            --env REGISTRY_HTTP_ADDR=0.0.0.0:80 \
             --env REGISTRY_HTTP_TLS_CERTIFICATE=/tls/tls.crt \
             --env REGISTRY_HTTP_TLS_KEY=/tls/tls.key \
             "$REGISTRY_IMAGE" >/dev/null
 
-          registry="$(docker port "$scan_id" 443/tcp)"
+          registry="$(docker port "$scan_id" 80/tcp)"
           # Trust the certificate for the push explicitly.
           certs_d="/etc/docker/certs.d/$registry"
           sudo -n install -D -m 0644 "$tls_dir/tls.crt" "$certs_d/ca.crt"
@@ -381,7 +381,7 @@ jobs:
             echo "::error::Could not find the digest of the pushed image"
             exit 1
           fi
-          scan_ref="$REMOTE_NAME@$digest"
+          scan_ref="$scan_host:80/$repository@$digest"
 
           trivy_args=(
             --rm
