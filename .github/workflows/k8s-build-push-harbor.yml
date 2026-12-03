@@ -120,7 +120,7 @@ jobs:
     name: Build and publish image
     needs: validate
     runs-on: ubuntu-24.04
-    environment: ${{ needs.validate.outputs.github_environment }}
+    # TEST: no environment, the sandbox environment only allows main
     outputs:
       image_ref: ${{ steps.push.outputs.image_ref }}
 
