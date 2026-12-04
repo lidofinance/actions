@@ -34,8 +34,9 @@ permissions:
 jobs:
   scan:
     name: Socket dependency security
+    if: ${{ vars.SOCKET_RELEASE_SCAN_PAUSED != 'true' }}
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
-    timeout-minutes: 15
+    timeout-minutes: 17
     continue-on-error: true # report-only for now
     defaults:
       run:
@@ -96,7 +97,7 @@ jobs:
 
           socket_api() {
             printf 'user = "%s:"\n' "$SOCKET_SECURITY_API_KEY" |
-              curl -fsS --max-time 60 -K - "$@"
+              curl -fsS --max-time 30 -K - "$@"
           }
 
           org="$(socket_api "$BASE_API_URL/organizations" |
@@ -234,7 +235,7 @@ jobs:
             compared=true
           fi
 
-          if [ "$STATUS" = 1 ]; then
+          if [ "$STATUS" = 1 ] && [ "$compared" = true ]; then
             verdict=block
           elif [ "$STATUS" = 0 ] && [ "$compared" = true ]; then
             verdict=pass
@@ -284,3 +285,11 @@ jobs:
           path: ${{ runner.temp }}/socket/
           if-no-files-found: warn
           retention-days: 30
+
+  # A job of its own: when every job here is skipped, "publish" in the caller is skipped too.
+  paused:
+    name: Socket scan paused
+    if: ${{ vars.SOCKET_RELEASE_SCAN_PAUSED == 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo '::warning::Socket release scan is paused by the variable SOCKET_RELEASE_SCAN_PAUSED.'

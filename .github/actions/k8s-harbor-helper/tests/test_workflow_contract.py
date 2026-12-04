@@ -249,6 +249,13 @@ class WorkflowContractTests(unittest.TestCase):
         )
         for block in run_blocks(scan):
             self.assertNotIn("${{", block)
+        self.assertEqual(
+            re.findall(r"(?m)^    if: (.*)$", scan),
+            [
+                "${{ vars.SOCKET_RELEASE_SCAN_PAUSED != 'true' }}",
+                "${{ vars.SOCKET_RELEASE_SCAN_PAUSED == 'true' }}",
+            ],
+        )
 
     def test_trivy_scans_an_archive_without_daemon_or_runner_temp_access(self) -> None:
         self.assertNotIn("docker.sock", self.workflow)
