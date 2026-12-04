@@ -49,11 +49,19 @@ jobs:
         run: |
           value="$(curl -fsS --max-time 20 \
             -H "Authorization: Bearer $GH_TOKEN" \
-            -H 'Accept: application/vnd.github.raw' "$SWITCH_URL" | tr -d '[:space:]')" || true
-          if [ "$value" = true ]; then
-            echo '::warning::Socket release scan is paused in lidofinance/actions.'
-            echo 'paused=true' >> "$GITHUB_OUTPUT"
-          fi
+            -H 'Accept: application/vnd.github.raw' "$SWITCH_URL" | tr -d '[:space:]')" || value=unavailable
+          case "$value" in
+            true)
+              echo '::warning::Socket release scan is paused in lidofinance/actions.'
+              echo 'paused=true' >> "$GITHUB_OUTPUT"
+              echo '## Socket release scan: paused in lidofinance/actions' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            false) ;;
+            *)
+              echo '::warning::The Socket scan pause state could not be read. The scan runs.'
+              echo '## Socket release scan: pause state unavailable, scan attempted' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac
 
   scan:
     name: Socket dependency security
