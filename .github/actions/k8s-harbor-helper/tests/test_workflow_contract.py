@@ -231,6 +231,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("    needs: validate\n", job.group())
         self.assertIn("    needs: [validate, socket]\n", self.workflow)
         self.assertIn(
+            "    if: ${{ !cancelled() && needs.validate.result == 'success' }}\n",
+            self.workflow,
+        )
+        self.assertIn(
             "      source_sha: ${{ needs.validate.outputs.source_sha }}\n", job.group()
         )
         self.assertEqual(
@@ -249,12 +253,14 @@ class WorkflowContractTests(unittest.TestCase):
         )
         for block in run_blocks(scan):
             self.assertNotIn("${{", block)
+        self.assertNotIn("vars.SOCKET_RELEASE_SCAN_PAUSED", scan)
+        self.assertIn(
+            "repos/lidofinance/actions/contents/.github/socket-release-scan-paused?ref=main",
+            scan,
+        )
         self.assertEqual(
             re.findall(r"(?m)^    if: (.*)$", scan),
-            [
-                "${{ vars.SOCKET_RELEASE_SCAN_PAUSED != 'true' }}",
-                "${{ vars.SOCKET_RELEASE_SCAN_PAUSED == 'true' }}",
-            ],
+            ["${{ needs.switch.outputs.paused != 'true' }}"],
         )
 
     def test_trivy_scans_an_archive_without_daemon_or_runner_temp_access(self) -> None:

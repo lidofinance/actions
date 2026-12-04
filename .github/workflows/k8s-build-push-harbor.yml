@@ -132,6 +132,8 @@ jobs:
   publish:
     name: Build and publish image
     needs: [validate, socket]
+    # Starts whatever the result of the Socket job is.
+    if: ${{ !cancelled() && needs.validate.result == 'success' }}
     runs-on: ubuntu-24.04
     environment: ${{ needs.validate.outputs.github_environment }}
     outputs:

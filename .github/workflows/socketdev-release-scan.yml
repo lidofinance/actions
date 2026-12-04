@@ -32,9 +32,33 @@ permissions:
   contents: read
 
 jobs:
+  switch:
+    name: Socket scan switch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    continue-on-error: true # an unreadable switch means "not paused"
+    outputs:
+      paused: ${{ steps.read.outputs.paused }}
+    env:
+      # Read from main at run time, so callers pinned to a commit see it too.
+      SWITCH_URL: https://api.github.com/repos/lidofinance/actions/contents/.github/socket-release-scan-paused?ref=main
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - id: read
+        shell: bash
+        run: |
+          value="$(curl -fsS --max-time 20 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H 'Accept: application/vnd.github.raw' "$SWITCH_URL" | tr -d '[:space:]')" || true
+          if [ "$value" = true ]; then
+            echo '::warning::Socket release scan is paused in lidofinance/actions.'
+            echo 'paused=true' >> "$GITHUB_OUTPUT"
+          fi
+
   scan:
     name: Socket dependency security
-    if: ${{ vars.SOCKET_RELEASE_SCAN_PAUSED != 'true' }}
+    needs: switch
+    if: ${{ needs.switch.outputs.paused != 'true' }}
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
     timeout-minutes: 17
     continue-on-error: true # report-only for now
@@ -285,11 +309,3 @@ jobs:
           path: ${{ runner.temp }}/socket/
           if-no-files-found: warn
           retention-days: 30
-
-  # A job of its own: when every job here is skipped, "publish" in the caller is skipped too.
-  paused:
-    name: Socket scan paused
-    if: ${{ vars.SOCKET_RELEASE_SCAN_PAUSED == 'true' }}
-    runs-on: ubuntu-24.04
-    steps:
-      - run: echo '::warning::Socket release scan is paused by the variable SOCKET_RELEASE_SCAN_PAUSED.'
