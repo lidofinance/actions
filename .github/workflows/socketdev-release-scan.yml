@@ -271,6 +271,7 @@ jobs:
 
           if [ "$verdict" != pass ]; then
             echo "::warning::Socket verdict is \"$verdict\". The scan is report-only, the release continues."
+            exit 1
           fi
 
       - name: Publish the job summary
