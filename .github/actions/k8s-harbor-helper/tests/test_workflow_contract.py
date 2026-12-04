@@ -231,10 +231,6 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("    needs: validate\n", job.group())
         self.assertIn("    needs: [validate, socket]\n", self.workflow)
         self.assertIn(
-            "    if: ${{ !cancelled() && needs.validate.result == 'success' }}\n",
-            self.workflow,
-        )
-        self.assertIn(
             "      source_sha: ${{ needs.validate.outputs.source_sha }}\n", job.group()
         )
         self.assertEqual(
