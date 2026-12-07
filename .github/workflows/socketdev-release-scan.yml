@@ -32,41 +32,23 @@ permissions:
   contents: read
 
 jobs:
-  switch:
-    name: Socket scan switch
+  paused:
+    name: Socket scan paused
+    # The organization sets the repository property socket_release_scan.
+    # This job reports the pause, so the caller's next job still starts.
+    if: ${{ github.event.repository.custom_properties.socket_release_scan == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    continue-on-error: true # an unreadable switch means "not paused"
-    outputs:
-      paused: ${{ steps.read.outputs.paused }}
-    env:
-      # Read from main at run time, so callers pinned to a commit see it too.
-      SWITCH_URL: https://api.github.com/repos/lidofinance/actions/contents/.github/socket-release-scan-paused?ref=main
-      GH_TOKEN: ${{ github.token }}
+    continue-on-error: true
     steps:
-      - id: read
-        shell: bash
+      - shell: bash
         run: |
-          value="$(curl -fsS --max-time 20 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H 'Accept: application/vnd.github.raw' "$SWITCH_URL" | tr -d '[:space:]')" || value=unavailable
-          case "$value" in
-            true)
-              echo '::warning::Socket release scan is paused in lidofinance/actions.'
-              echo 'paused=true' >> "$GITHUB_OUTPUT"
-              echo '## Socket release scan: paused in lidofinance/actions' >> "$GITHUB_STEP_SUMMARY"
-              ;;
-            false) ;;
-            *)
-              echo '::warning::The Socket scan pause state could not be read. The scan runs.'
-              echo '## Socket release scan: pause state unavailable, scan attempted' >> "$GITHUB_STEP_SUMMARY"
-              ;;
-          esac
+          echo '::warning::Socket release scan is paused by the repository property socket_release_scan.'
+          echo '## Socket release scan: paused' >> "$GITHUB_STEP_SUMMARY"
 
   scan:
     name: Socket dependency security
-    needs: switch
-    if: ${{ needs.switch.outputs.paused != 'true' }}
+    if: ${{ github.event.repository.custom_properties.socket_release_scan != 'false' }}
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
     timeout-minutes: 17
     continue-on-error: true # report-only for now
