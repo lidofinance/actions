@@ -250,10 +250,15 @@ class WorkflowContractTests(unittest.TestCase):
         for block in run_blocks(scan):
             self.assertNotIn("${{", block)
         self.assertNotIn("vars.SOCKET_RELEASE_SCAN_PAUSED", scan)
-        prop = "github.event.repository.custom_properties.socket_release_scan_enabled"
+        self.assertNotIn("custom_properties", scan)
+        self.assertIn(
+            "PROPERTIES_URL: https://api.github.com/repos/lidofinance/actions/properties/values\n",
+            scan,
+        )
+        self.assertIn('.property_name == "socket_release_scan_skip"', scan)
         self.assertEqual(
             re.findall(r"(?m)^    if: (.*)$", scan),
-            [f"${{{{ {prop} == 'false' }}}}", f"${{{{ {prop} != 'false' }}}}"],
+            ["${{ needs.switch.outputs.skip != 'true' }}"],
         )
 
     def test_trivy_scans_from_a_temporary_registry_without_daemon_or_runner_temp_access(self) -> None:

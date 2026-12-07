@@ -32,23 +32,44 @@ permissions:
   contents: read
 
 jobs:
-  paused:
-    name: Socket scan paused
-    # The organization sets the repository property socket_release_scan_enabled.
-    # This job reports the pause, so the caller's next job still starts.
-    if: ${{ github.event.repository.custom_properties.socket_release_scan_enabled == 'false' }}
+  switch:
+    name: Socket scan switch
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    continue-on-error: true
+    continue-on-error: true # an unreadable property means "do not skip"
+    outputs:
+      skip: ${{ steps.read.outputs.skip }}
+    env:
+      # The organization sets socket_release_scan_skip on lidofinance/actions.
+      # Read at run time, so callers pinned to a commit see it too.
+      PROPERTIES_URL: https://api.github.com/repos/lidofinance/actions/properties/values
+      GH_TOKEN: ${{ github.token }}
     steps:
-      - shell: bash
+      - id: read
+        shell: bash
         run: |
-          echo '::warning::Socket release scan is paused by the repository property socket_release_scan_enabled.'
-          echo '## Socket release scan: paused' >> "$GITHUB_STEP_SUMMARY"
+          read_property() {
+            curl -fsS --max-time 20 -H 'Accept: application/vnd.github+json' "$@" "$PROPERTIES_URL" |
+              jq -r '[.[] | select(.property_name == "socket_release_scan_skip") | .value] | first // "false"'
+          }
+          value="$(read_property -H "Authorization: Bearer $GH_TOKEN")" || value="$(read_property)" || value=unavailable
+          case "$value" in
+            true)
+              echo '::warning::Socket release scan is skipped by the property socket_release_scan_skip of lidofinance/actions.'
+              echo 'skip=true' >> "$GITHUB_OUTPUT"
+              echo '## Socket release scan: skipped by lidofinance/actions' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            false) ;;
+            *)
+              echo '::warning::The property socket_release_scan_skip could not be read. The scan runs.'
+              echo '## Socket release scan: skip property unavailable, scan attempted' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+          esac
 
   scan:
     name: Socket dependency security
-    if: ${{ github.event.repository.custom_properties.socket_release_scan_enabled != 'false' }}
+    needs: switch
+    if: ${{ needs.switch.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
     timeout-minutes: 17
     continue-on-error: true # report-only for now
