@@ -259,11 +259,26 @@ class WorkflowContractTests(unittest.TestCase):
             ["${{ needs.switch.outputs.paused != 'true' }}"],
         )
 
-    def test_trivy_scans_an_archive_without_daemon_or_runner_temp_access(self) -> None:
+    def test_trivy_scans_from_a_temporary_registry_without_daemon_or_runner_temp_access(self) -> None:
+        scan = re.search(
+            r"(?ms)^      - name: Scan Docker image with Trivy.*?(?=^      - name:)",
+            self.workflow,
+        ).group()
         self.assertNotIn("docker.sock", self.workflow)
         self.assertNotIn('$RUNNER_TEMP:/', self.workflow)
-        self.assertIn('--input /input/image.tar', self.workflow)
-        self.assertIn('"$trivy_dir/image.tar:/input/image.tar:ro"', self.workflow)
+        self.assertNotIn("--insecure", self.workflow)
+        self.assertNotIn("/etc/hosts", self.workflow)
+        self.assertEqual(re.findall(r"/etc/docker\S*", self.workflow), ['/etc/docker/certs.d/$registry"'])
+        self.assertIn('sudo -n rm -rf -- "$certs_d"', scan)
+        self.assertIn("REMOTE_NAME: ${{ needs.validate.outputs.remote_name }}", scan)
+        self.assertRegex(scan, r"REGISTRY_IMAGE: docker\.io/library/registry@sha256:[0-9a-f]{64}  # ")
+        self.assertIn('scan_host="harbor-core"', scan)
+        self.assertIn('--network-alias "$scan_host"', scan)
+        self.assertIn("--publish 127.0.0.1::80", scan)
+        self.assertIn("--image-src remote", scan)
+        self.assertIn('scan_ref="$scan_host:80/$repository@$digest"', scan)
+        self.assertIn("trap cleanup EXIT", scan)
+        self.assertIn("timeout-minutes: 20", scan)
         self.assertIn('"$trivy_dir/cache:/cache"', self.workflow)
         self.assertIn('"$trivy_dir/reports:/reports"', self.workflow)
         self.assertIn('TRIVY_CACHE_DIR=/cache', self.workflow)
@@ -274,10 +289,7 @@ class WorkflowContractTests(unittest.TestCase):
             'TRIVY_REPORT: ${{ runner.temp }}/trivy/reports/trivy-report.json',
             self.workflow,
         )
-        self.assertLess(
-            self.workflow.index('docker save --output'),
-            self.workflow.index('vex repo download'),
-        )
+        self.assertLess(scan.index('docker push'), scan.index('vex repo download'))
 
     def test_dhi_validation_uses_exported_dockerfile_before_build_and_login(self) -> None:
         self.assertLess(
