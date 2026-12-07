@@ -250,7 +250,7 @@ class WorkflowContractTests(unittest.TestCase):
         for block in run_blocks(scan):
             self.assertNotIn("${{", block)
         self.assertNotIn("vars.SOCKET_RELEASE_SCAN_PAUSED", scan)
-        prop = "github.event.repository.custom_properties.socket_release_scan"
+        prop = "github.event.repository.custom_properties.socket_release_scan_enabled"
         self.assertEqual(
             re.findall(r"(?m)^    if: (.*)$", scan),
             [f"${{{{ {prop} == 'false' }}}}", f"${{{{ {prop} != 'false' }}}}"],

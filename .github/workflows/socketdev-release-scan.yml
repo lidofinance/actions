@@ -34,21 +34,21 @@ permissions:
 jobs:
   paused:
     name: Socket scan paused
-    # The organization sets the repository property socket_release_scan.
+    # The organization sets the repository property socket_release_scan_enabled.
     # This job reports the pause, so the caller's next job still starts.
-    if: ${{ github.event.repository.custom_properties.socket_release_scan == 'false' }}
+    if: ${{ github.event.repository.custom_properties.socket_release_scan_enabled == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     continue-on-error: true
     steps:
       - shell: bash
         run: |
-          echo '::warning::Socket release scan is paused by the repository property socket_release_scan.'
+          echo '::warning::Socket release scan is paused by the repository property socket_release_scan_enabled.'
           echo '## Socket release scan: paused' >> "$GITHUB_STEP_SUMMARY"
 
   scan:
     name: Socket dependency security
-    if: ${{ github.event.repository.custom_properties.socket_release_scan != 'false' }}
+    if: ${{ github.event.repository.custom_properties.socket_release_scan_enabled != 'false' }}
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
     timeout-minutes: 17
     continue-on-error: true # report-only for now
