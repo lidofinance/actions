@@ -37,8 +37,53 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A fork PR gets no secrets, so Socket cannot scan it. It passes only when it
+  # changes none of the files Socket scans.
+  fork:
+    name: Socket fork PR check
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Fail when the fork PR changes dependency manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
+            --jq '.[].filename' > files.txt
+          curl -fsS --max-time 60 https://api.socket.dev/v0/report/supported > supported.json
+          python3 - <<'EOF'
+          import fnmatch, json, os, re, sys
+
+          def expand(pattern):  # {a,b} alternatives, nested ones included
+              m = re.search(r'\{([^{}]*)\}', pattern)
+              if not m:
+                  return [pattern]
+              return [p for alt in m.group(1).split(',')
+                      for p in expand(pattern[:m.start()] + alt + pattern[m.end():])]
+
+          patterns = [p.lower() for eco in json.load(open('supported.json')).values()
+                      for entry in eco.values() for p in expand(entry['pattern'])]
+          files = open('files.txt').read().splitlines()
+          found = sorted({f for f in files for p in patterns
+                          if fnmatch.fnmatch(f.lower(), p) or fnmatch.fnmatch(f.lower(), '*/' + p)})
+          for f in found:
+              print(f'::error::Dependency manifest changed: {f}')
+          # The API lists at most 3000 files of a PR.
+          if found or not patterns or len(files) < int(os.environ['CHANGED_FILES']):
+              print('::error::Socket cannot scan a PR from a fork. A maintainer has to push this branch to '
+                    f"{os.environ['GITHUB_REPOSITORY']} and open the PR from there.")
+              sys.exit(1)
+          print('::notice::Not scanned: a PR from a fork. It changes no dependency manifests.')
+          EOF
+
   scan:
     name: Socket dependency security
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
     timeout-minutes: 12 # one scan takes 1-3 minutes; a stuck Socket request would otherwise hold the job
     defaults:
