@@ -92,9 +92,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: lidofinance/actions
-          # The commit that holds the lock file of Socket Python CLI 2.13.2.
+          # The commit that holds the lock file of Socket Python CLI 2.16.1.
           # Update it together with the lock file.
-          ref: d582517d791477f5ca5719782b7a49a6af71a9ba
+          ref: dbd377660c4f657293c8888c5e4e7a579319839a
           path: tooling
           sparse-checkout: .github/tools
           persist-credentials: false
