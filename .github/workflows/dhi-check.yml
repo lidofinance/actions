@@ -34,7 +34,7 @@ jobs:
           import os, re, subprocess
           from urllib.parse import quote
 
-          DOCKERFILE = re.compile(r'(^|/)([^/]*\.)?dockerfile(\.[^/]*)?$', re.I)
+          DOCKERFILE = re.compile(r'(^|/)(Dockerfile(\.[^/]*)?|dockerfile|[^/]*\.[Dd]ockerfile)$')
           DHI = re.compile(r'(docker\.io/)?(dhi\.io/|lidofinance/dhi-)')
           FROM = re.compile(r'\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?', re.I)
           ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
