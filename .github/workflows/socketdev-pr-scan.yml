@@ -54,7 +54,7 @@ jobs:
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
             --jq '.[].filename' > files.txt
-          if ! curl -fsS --max-time 60 https://api.socket.dev/v0/report/supported > supported.json; then
+          if ! curl -fsS --max-time 30 --retry 5 --retry-delay 10 https://api.socket.dev/v0/report/supported > supported.json; then
             echo '::error::Could not load the list of files Socket scans.'
             exit 1
           fi
