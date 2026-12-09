@@ -48,7 +48,7 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - name: Check out the fallback list of files Socket scans
+      - name: Check out the list of files Socket scans
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: lidofinance/actions
@@ -57,41 +57,26 @@ jobs:
           persist-credentials: false
 
       - name: Fail when the fork PR changes dependency manifests
-        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          # To update the file: this request | jq -r '.[][].pattern' | LC_ALL=C sort -u
-          FALLBACK: tooling/.github/tools/socket-supported-files.txt
+          # One file name pattern per line; update-socket-supported-files.py rewrites it.
+          PATTERNS: tooling/.github/tools/socket-supported-files.txt
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
             --jq '.[].filename' > files.txt
-          if ! curl -fsS --max-time 30 --retry 5 --retry-delay 10 https://api.socket.dev/v0/report/supported |
-            jq -er '.[][].pattern' > patterns.txt; then
-            echo '::warning::Socket did not return the list of files it scans. Using the copy from lidofinance/actions.'
-            cp "$FALLBACK" patterns.txt
-          fi
           python3 - <<'EOF'
-          import fnmatch, os, re, sys
+          import fnmatch, os, sys
 
-          def expand(pattern):  # "pnpm-lock.y{a,}ml" -> pnpm-lock.yaml, pnpm-lock.yml
-              braces = re.search(r'\{([^{}]*)\}', pattern)
-              if not braces:
-                  return [pattern.lower()]
-              before, after = pattern[:braces.start()], pattern[braces.end():]
-              return [p for option in braces.group(1).split(',') for p in expand(before + option + after)]
-
-          def is_manifest(path):  # a pattern matches in any directory
-              path = path.lower()
-              return any(fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path, '*/' + p) for p in patterns)
-
-          patterns = [p for line in open('patterns.txt').read().splitlines() for p in expand(line)]
+          patterns = open(os.environ['PATTERNS']).read().lower().splitlines()
           files = open('files.txt').read().splitlines()
-          manifests = [f for f in files if is_manifest(f)]
+          # A pattern matches the end of a path, in any directory.
+          manifests = [f for f in files
+                       if any(fnmatch.fnmatch('/' + f.lower(), '*/' + p) for p in patterns)]
           for f in manifests:
               print(f'::error::Dependency manifest changed: {f}')
           # GitHub lists at most 3000 files of a PR, so a larger PR is not fully checked.
-          if manifests or not patterns or len(files) >= 3000:
+          if manifests or len(files) >= 3000:
               print('::error::Socket cannot scan a PR from a fork. A maintainer has to push this branch to '
                     f"{os.environ['GITHUB_REPOSITORY']} and open the PR from there.")
               sys.exit(1)
