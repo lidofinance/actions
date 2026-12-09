@@ -23,9 +23,14 @@ def expand(pattern):
     return [p for option in options for p in expand(before + option + after)]
 
 
-with urllib.request.urlopen(URL, timeout=30) as response:
-    supported = json.load(response)
-patterns = {p for ecosystem in supported.values() for entry in ecosystem.values()
-            for p in expand(entry['pattern'])}
-TARGET.write_text('\n'.join(sorted(patterns)) + '\n')
-print(f'{len(patterns)} patterns written to {TARGET}')
+def main():
+    with urllib.request.urlopen(URL, timeout=30) as response:
+        supported = json.load(response)
+    patterns = {p for ecosystem in supported.values() for entry in ecosystem.values()
+                for p in expand(entry['pattern'])}
+    TARGET.write_text('\n'.join(sorted(patterns)) + '\n')
+    print(f'{len(patterns)} patterns written to {TARGET}')
+
+
+if __name__ == '__main__':
+    main()
