@@ -88,8 +88,5 @@ def main(comment_file):
             file.write(comment)
 
 
-raise SystemExit("temporary failure")
 if __name__ == '__main__':
     main(sys.argv[1])
-
-raise SystemExit("temporary failure")
