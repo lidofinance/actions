@@ -10,7 +10,7 @@
 #    every finding is new and the whole snapshot is reported. Compared with the
 #    head scan of the default branch, Socket Python CLI 2.13.2 left out the
 #    findings of packages it counted as updated or replaced. CLI 2.16.1 reports
-#    them in .github/tools/tests; this is not confirmed with the real API yet.
+#    them, in .github/tools/tests and in a test run against the Socket API.
 # 2. EVENT_ACTION=synchronize. The CLI scans only some PR actions and exits 0
 #    on the rest. Forcing one supported action keeps every PR event on the same
 #    scan path.
