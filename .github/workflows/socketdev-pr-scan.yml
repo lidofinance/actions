@@ -45,21 +45,34 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: read
     steps:
+      - name: Check out the fallback list of files Socket scans
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lidofinance/actions
+          ref: ${{ github.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+
       - name: Fail when the fork PR changes dependency manifests
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          # To update the file: this request | jq -r '.[][].pattern' | LC_ALL=C sort -u
+          FALLBACK: tooling/.github/tools/socket-supported-files.txt
         run: |
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
             --jq '.[].filename' > files.txt
-          if ! curl -fsS --max-time 30 --retry 5 --retry-delay 10 https://api.socket.dev/v0/report/supported > supported.json; then
-            echo '::error::Could not load the list of files Socket scans.'
-            exit 1
+          if ! curl -fsS --max-time 30 --retry 5 --retry-delay 10 https://api.socket.dev/v0/report/supported |
+            jq -er '.[][].pattern' > patterns.txt; then
+            echo '::warning::Socket did not return the list of files it scans. Using the copy from lidofinance/actions.'
+            cp "$FALLBACK" patterns.txt
           fi
           python3 - <<'EOF'
-          import fnmatch, json, os, re, sys
+          import fnmatch, os, re, sys
 
           def expand(pattern):  # "pnpm-lock.y{a,}ml" -> pnpm-lock.yaml, pnpm-lock.yml
               braces = re.search(r'\{([^{}]*)\}', pattern)
@@ -72,11 +85,7 @@ jobs:
               path = path.lower()
               return any(fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path, '*/' + p) for p in patterns)
 
-          patterns = []
-          for ecosystem in json.load(open('supported.json')).values():
-              for entry in ecosystem.values():
-                  patterns += expand(entry['pattern'])
-
+          patterns = [p for line in open('patterns.txt').read().splitlines() for p in expand(line)]
           files = open('files.txt').read().splitlines()
           manifests = [f for f in files if is_manifest(f)]
           for f in manifests:
