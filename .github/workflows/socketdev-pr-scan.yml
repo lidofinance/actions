@@ -51,30 +51,38 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
         run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" \
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
             --jq '.[].filename' > files.txt
-          curl -fsS --max-time 60 https://api.socket.dev/v0/report/supported > supported.json
+          if ! curl -fsS --max-time 60 https://api.socket.dev/v0/report/supported > supported.json; then
+            echo '::error::Could not load the list of files Socket scans.'
+            exit 1
+          fi
           python3 - <<'EOF'
           import fnmatch, json, os, re, sys
 
-          def expand(pattern):  # {a,b} alternatives, nested ones included
-              m = re.search(r'\{([^{}]*)\}', pattern)
-              if not m:
-                  return [pattern]
-              return [p for alt in m.group(1).split(',')
-                      for p in expand(pattern[:m.start()] + alt + pattern[m.end():])]
+          def expand(pattern):  # "pnpm-lock.y{a,}ml" -> pnpm-lock.yaml, pnpm-lock.yml
+              braces = re.search(r'\{([^{}]*)\}', pattern)
+              if not braces:
+                  return [pattern.lower()]
+              before, after = pattern[:braces.start()], pattern[braces.end():]
+              return [p for option in braces.group(1).split(',') for p in expand(before + option + after)]
 
-          patterns = [p.lower() for eco in json.load(open('supported.json')).values()
-                      for entry in eco.values() for p in expand(entry['pattern'])]
+          def is_manifest(path):  # a pattern matches in any directory
+              path = path.lower()
+              return any(fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path, '*/' + p) for p in patterns)
+
+          patterns = []
+          for ecosystem in json.load(open('supported.json')).values():
+              for entry in ecosystem.values():
+                  patterns += expand(entry['pattern'])
+
           files = open('files.txt').read().splitlines()
-          found = sorted({f for f in files for p in patterns
-                          if fnmatch.fnmatch(f.lower(), p) or fnmatch.fnmatch(f.lower(), '*/' + p)})
-          for f in found:
+          manifests = [f for f in files if is_manifest(f)]
+          for f in manifests:
               print(f'::error::Dependency manifest changed: {f}')
-          # The API lists at most 3000 files of a PR.
-          if found or not patterns or len(files) < int(os.environ['CHANGED_FILES']):
+          # GitHub lists at most 3000 files of a PR, so a larger PR is not fully checked.
+          if manifests or not patterns or len(files) >= 3000:
               print('::error::Socket cannot scan a PR from a fork. A maintainer has to push this branch to '
                     f"{os.environ['GITHUB_REPOSITORY']} and open the PR from there.")
               sys.exit(1)
