@@ -24,64 +24,25 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          path: repo
+          persist-credentials: false
+
+      - name: Checkout the check script
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: lidofinance/actions
+          ref: ${{ github.workflow_sha }} # same commit as this workflow file
+          path: tooling
+          sparse-checkout: .github/tools/dhi_check.py
+          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Find base images that are not DHI
+        working-directory: repo
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: |
-          python3 - <<'EOF'
-          import os, re, subprocess
-          from urllib.parse import quote
-
-          DOCKERFILE = re.compile(r'(^|/)(Dockerfile(\.[^/]*)?|dockerfile|[^/]*\.[Dd]ockerfile)$')
-          DHI = re.compile(r'(docker\.io/)?(dhi\.io/|lidofinance/dhi-)')
-          FROM = re.compile(r'\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?', re.I)
-          ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
-          VAR = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
-
-          def images(path):
-              args, stages, continued = {}, set(), False
-              for number, line in enumerate(open(path, errors='replace'), 1):
-                  inside, continued = continued, line.rstrip().endswith('\\')
-                  if inside:
-                      continue
-                  if (arg := ARG.match(line)) and not stages:
-                      args[arg[1]] = arg[2].strip('"\'')
-                  elif stage := FROM.match(line):
-                      # An ARG without a default leaves "$": the image is unknown, so it is skipped.
-                      image = VAR.sub(lambda m: args.get(m[1] or m[2]) or m[3] or '$', stage[1])
-                      known = re.fullmatch(r'[\w.:/@-]+', image) and image.lower() not in stages | {'scratch'}
-                      stages.add((stage[2] or '').lower())
-                      if known and not DHI.match(image):
-                          yield number, image
-
-          files = subprocess.run(['git', 'ls-files', '-z'], capture_output=True, text=True, check=True).stdout
-          rows = []
-          for path in filter(DOCKERFILE.search, files.split('\0')):
-              name = re.sub(r'[^\w./@ +-]', '?', path)
-              for number, image in images(path):
-                  print(f'::warning file={name},line={number},title=Not a DHI image::{image}')
-                  url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/blob/{os.environ['HEAD_SHA']}/{quote(path)}#L{number}"
-                  rows.append(f'> | [`{name}:{number}`]({url}) | `{image}` |')
-
-          if rows:
-              body = '\n'.join([
-                  '<!-- dhi-check -->',
-                  '> [!WARNING]',
-                  '> ### 🐳 Base images that are not Docker Hardened Images',
-                  '>',
-                  '> | Dockerfile | Image |',
-                  '> |---|---|',
-                  *rows[:50],
-                  *([f'>\n> …and {len(rows) - 50} more.'] if len(rows) > 50 else []),
-                  '>',
-                  '> Please move them to [Docker Hardened Images](https://docs.docker.com/dhi/) (`dhi.io/...`). This check does not block the merge.',
-                  '',
-              ])
-              open(os.environ['RUNNER_TEMP'] + '/dhi-comment.md', 'w').write(body)
-              open(os.environ['GITHUB_STEP_SUMMARY'], 'a').write(body)
-          EOF
+        # -I: Python must not import modules from the checked-out repository.
+        run: python3 -I "$GITHUB_WORKSPACE/tooling/.github/tools/dhi_check.py" "$RUNNER_TEMP/dhi-comment.md"
 
       - name: Update the PR comment
         if: github.event_name == 'pull_request'

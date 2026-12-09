@@ -1,0 +1,87 @@
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dhi_check  # noqa: E402
+
+
+def images(text):
+    return list(dhi_check.base_images(text.splitlines()))
+
+
+class BaseImageTests(unittest.TestCase):
+    def test_stages_and_scratch_are_not_images(self):
+        text = 'FROM node:24 AS build\nFROM build AS test\nFROM scratch\nfrom Test\n'
+        self.assertEqual(images(text), [(1, 'node:24')])
+
+    def test_arg_defaults_are_substituted(self):
+        text = 'ARG V=24\nARG OS="alpine"\nFROM --platform=$BUILDPLATFORM node:${V}-$OS\nFROM ${X:-python:3}\n'
+        self.assertEqual(images(text), [(3, 'node:24-alpine'), (4, 'python:3')])
+
+    def test_image_without_a_known_value_is_skipped(self):
+        self.assertEqual(images('ARG BASE\nFROM ${BASE}\nARG LATE=x\nFROM $LATE\n'), [])
+
+    def test_continued_lines_and_comments_are_not_instructions(self):
+        self.assertEqual(images('FROM a\nRUN psql -c "select 1 \\\nFROM users"\n# FROM b\n'), [(1, 'a')])
+
+    def test_text_that_is_not_an_image_name_is_skipped(self):
+        self.assertEqual(images('FROM a`b\nFROM a|b\nFROM [x](y)\n'), [])
+
+    def test_dhi_images(self):
+        for image in 'dhi.io/node:24', 'lidofinance/dhi-python:3', 'docker.io/lidofinance/dhi-node:24@sha256:ab':
+            self.assertTrue(dhi_check.DHI.match(image), image)
+        for image in 'node:24', 'evil.io/dhi.io/node', 'lidofinance/node':
+            self.assertFalse(dhi_check.DHI.match(image), image)
+
+    def test_dockerfile_names(self):
+        for name in 'Dockerfile', 'a/Dockerfile.k8s', 'a/api.Dockerfile', 'api.dockerfile', 'dockerfile':
+            self.assertTrue(dhi_check.DOCKERFILE.search(name), name)
+        for name in 'a/dockerfile.py', 'notDockerfile', 'Dockerfile/x':
+            self.assertFalse(dhi_check.DOCKERFILE.search(name), name)
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, files, links=()):
+        with tempfile.TemporaryDirectory() as temp:
+            repo, comment = Path(temp, 'repo'), Path(temp, 'comment.md')
+            repo.mkdir()
+            Path(temp, 'outside').write_text('FROM secret\n')
+            for name, text in files.items():
+                (repo / name).write_text(text)
+            for name in links:
+                (repo / name).symlink_to('../outside')
+            subprocess.run(['git', 'init', '-q'], cwd=repo, check=True)
+            subprocess.run(['git', 'add', '-A'], cwd=repo, check=True)
+            env = {'GITHUB_SERVER_URL': 'https://github.com', 'GITHUB_REPOSITORY': 'o/r',
+                   'HEAD_SHA': 'abc', 'GITHUB_STEP_SUMMARY': str(Path(temp, 'summary'))}
+            cwd = os.getcwd()
+            os.chdir(repo)
+            try:
+                with mock.patch.dict(os.environ, env), mock.patch('builtins.print') as output:
+                    dhi_check.main(str(comment))
+            finally:
+                os.chdir(cwd)
+            return comment.read_text() if comment.exists() else None, [call.args[0] for call in output.call_args_list]
+
+    def test_comment_lists_only_images_that_are_not_dhi(self):
+        comment, output = self.run_main({'Dockerfile': 'FROM dhi.io/node:24 AS a\nFROM nginx:1\n', 'x|y.dockerfile': 'FROM go:1\n'})
+        self.assertTrue(comment.startswith(dhi_check.MARKER))
+        self.assertIn('[`Dockerfile:2`](https://github.com/o/r/blob/abc/Dockerfile#L2) | `nginx:1`', comment)
+        self.assertIn('[`x?y.dockerfile:1`](https://github.com/o/r/blob/abc/x%7Cy.dockerfile#L1)', comment)
+        self.assertNotIn('dhi.io', comment.replace('(`dhi.io/...`)', ''))
+        self.assertIn('::warning file=Dockerfile,line=2,title=Not a DHI image::nginx:1', output)
+
+    def test_no_comment_when_every_image_is_dhi(self):
+        self.assertEqual(self.run_main({'Dockerfile': 'FROM dhi.io/node:24\n'}), (None, []))
+
+    def test_symlink_is_not_read(self):
+        self.assertEqual(self.run_main({}, links=['Dockerfile']), (None, []))
+
+
+if __name__ == '__main__':
+    unittest.main()
