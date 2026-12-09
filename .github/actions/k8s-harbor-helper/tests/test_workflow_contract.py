@@ -90,7 +90,6 @@ class WorkflowContractTests(unittest.TestCase):
                 "configure",
                 "populate-build-info",
                 "prepare-context",
-                "prepare-dhi-policy",
                 "prepare-trivy",
                 "revalidate-release",
                 "summarize-trivy",
@@ -308,7 +307,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIsNotNone(check)
         self.assertIn("DOCKERFILE: ${{ steps.context.outputs.dockerfile }}", check.group())
         self.assertIn("TARGET: ${{ inputs.target }}", check.group())
-        self.assertIn("DHI_POLICY: ${{ steps.dhi-policy.outputs.dhi_policy }}", check.group())
+        self.assertNotIn("\n          DHI_POLICY:", check.group())  # exceptions are paused
         for argument, output in (
             ("BUILD_VERSION", "image_tag"), ("BUILD_BRANCH", "source_branch"),
             ("BUILD_COMMIT", "source_sha"),
@@ -318,6 +317,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("continue-on-error: true", check.group())
         self.assertNotIn("if:", check.group())
 
+    @unittest.skip("DHI exceptions are paused")
     def test_policy_snapshot_is_archived_before_validation_even_when_check_blocks(self) -> None:
         self.assertLess(
             self.workflow.index("command: prepare-dhi-policy"),
@@ -348,8 +348,6 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_only_advisory_security_steps_can_continue_on_error(self) -> None:
         advisory = {
-            "Download trusted DHI exceptions",
-            "Upload effective DHI exceptions and source",
             "Check DHI base images and approved exceptions",
             "Login to DHI registry",
             "Login to Docker Hub for Lido DHI",
@@ -359,7 +357,8 @@ class WorkflowContractTests(unittest.TestCase):
             "Upload Trivy vulnerability report",
         }
         actual = set()
-        for block in re.split(r"(?m)^      - name: ", self.workflow)[1:]:
+        active = re.sub(r"(?m)^ *#.*\n", "", self.workflow)  # without the paused steps
+        for block in re.split(r"(?m)^      - name: ", active)[1:]:
             if "continue-on-error:" in block:
                 name = block.splitlines()[0]
                 if name in {"Create Lido VEX repository token", "Prepare trusted Trivy VEX configuration", "Scan Docker image with Trivy"}:
@@ -408,10 +407,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("--vuln-type", self.workflow)
 
     def test_missing_reports_do_not_block_the_advisory_pipeline(self) -> None:
-        for name in (
-            "Upload Trivy vulnerability report",
-            "Upload effective DHI exceptions and source",
-        ):
+        for name in ("Upload Trivy vulnerability report",):
             block = re.search(
                 rf"(?ms)^      - name: {re.escape(name)}.*?(?=^      - name:)",
                 self.workflow,

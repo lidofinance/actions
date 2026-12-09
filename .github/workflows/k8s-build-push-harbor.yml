@@ -200,24 +200,25 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
           SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
 
-      - name: Download trusted DHI exceptions
-        id: dhi-policy
-        continue-on-error: true
-        uses: lidofinance/actions/.github/actions/k8s-harbor-helper@7ffc0136e460b5c66d8c9f84b2f2a89dedd0366a
-        with:
-          command: prepare-dhi-policy
-        env:
-          GITHUB_TOKEN: ${{ secrets.VEX_DB_READ_TOKEN || github.token }}
-          RUNNER_TEMP: ${{ runner.temp }}
+      # Paused: the DHI exceptions policy has no repository to load from yet.
+      # - name: Download trusted DHI exceptions
+      #   id: dhi-policy
+      #   continue-on-error: true
+      #   uses: lidofinance/actions/.github/actions/k8s-harbor-helper@7ffc0136e460b5c66d8c9f84b2f2a89dedd0366a
+      #   with:
+      #     command: prepare-dhi-policy
+      #   env:
+      #     GITHUB_TOKEN: ${{ secrets.VEX_DB_READ_TOKEN || github.token }}
+      #     RUNNER_TEMP: ${{ runner.temp }}
 
-      - name: Upload effective DHI exceptions and source
-        continue-on-error: true
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
-        with:
-          name: ${{ steps.dhi-policy.outputs.dhi_policy_id }}
-          path: ${{ steps.dhi-policy.outputs.dhi_policy_dir }}
-          if-no-files-found: warn
-          retention-days: 30
+      # - name: Upload effective DHI exceptions and source
+      #   continue-on-error: true
+      #   uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+      #   with:
+      #     name: ${{ steps.dhi-policy.outputs.dhi_policy_id }}
+      #     path: ${{ steps.dhi-policy.outputs.dhi_policy_dir }}
+      #     if-no-files-found: warn
+      #     retention-days: 30
 
       - name: Check DHI base images and approved exceptions
         continue-on-error: true
@@ -226,7 +227,7 @@ jobs:
           command: check-dhi
         env:
           TARGET: ${{ inputs.target }}
-          DHI_POLICY: ${{ steps.dhi-policy.outputs.dhi_policy }}
+          # DHI_POLICY: ${{ steps.dhi-policy.outputs.dhi_policy }}
           DOCKERFILE: ${{ steps.context.outputs.dockerfile }}
           BUILD_VERSION: ${{ needs.validate.outputs.image_tag }}
           BUILD_BRANCH: ${{ needs.validate.outputs.source_branch }}

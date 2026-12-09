@@ -159,7 +159,17 @@ class DhiPolicyTests(unittest.TestCase):
         for target in ("staging", "prod", "critical"):
             with self.subTest(target=target), self.assertRaisesRegex(WorkflowError, "blocks publication"):
                 self.check(target)
-        self.assertIn("DHI base-image policy", self.summary.read_text())
+        summary = self.summary.read_text()
+        self.assertIn("DHI base-image policy", summary)
+        self.assertIn("> [!WARNING]", summary)
+        self.assertIn("> - `line 1 FROM: nginx:alpine is not a DHI image", summary)
+
+    def test_summary_has_no_warning_without_findings_and_keeps_text_in_code(self) -> None:
+        self.check()
+        self.assertNotIn("[!WARNING]", self.summary.read_text())
+        self.dockerfile.write_text("FROM a`b|[x](y)\n")
+        self.check("dev")
+        self.assertIn("> - `Dockerfile line 1: invalid image reference 'a'b|[x](y)'`\n", self.summary.read_text())
 
     def test_registry_lookalikes_and_scratch_are_not_implicitly_allowed(self) -> None:
         for image in (
@@ -247,10 +257,11 @@ class DhiPolicyTests(unittest.TestCase):
             with self.subTest(argument=argument), self.assertRaises(WorkflowError):
                 self.check("dev", **{argument: ""})
 
-    def test_missing_prepared_snapshot_path_fails_closed(self) -> None:
+    def test_without_a_snapshot_there_are_no_exceptions(self) -> None:
         self.dockerfile.write_text("FROM nginx:alpine\n")
-        with self.assertRaisesRegex(WorkflowError, "DHI_POLICY is empty"):
+        with self.assertRaisesRegex(WorkflowError, "blocks publication"):
             check_dhi(self.environment(DHI_POLICY=""))
+        self.assertIn("Approved exceptions: 0", self.summary.read_text())
 
 
 if __name__ == "__main__":
