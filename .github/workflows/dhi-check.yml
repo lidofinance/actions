@@ -24,6 +24,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          ref: ${{ github.event.pull_request.head.sha }} # the lines the comment links to
           path: repo
           persist-credentials: false
 
@@ -38,6 +39,8 @@ jobs:
           persist-credentials: false
 
       - name: Find base images that are not DHI
+        id: find
+        continue-on-error: true # a failure here must not block the merge
         working-directory: repo
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -45,7 +48,7 @@ jobs:
         run: python3 -I "$GITHUB_WORKSPACE/tooling/.github/tools/dhi_check.py" "$RUNNER_TEMP/dhi-comment.md"
 
       - name: Update the PR comment
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && steps.find.outcome == 'success'
         continue-on-error: true # a fork PR has a read-only token
         env:
           GH_TOKEN: ${{ github.token }}
