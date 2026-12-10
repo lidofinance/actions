@@ -82,7 +82,6 @@ jobs:
       SCAN_REPO: ${{ github.event.repository.name }}
       SCAN_BRANCH: ${{ inputs.source_branch }}
       SCAN_COMMIT: ${{ inputs.source_sha }}
-      REPO_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       TARGET: ${{ inputs.target }}
       BASE_API_URL: https://api.socket.dev/v0
       # The reachability engine (Coana CLI). Update together with the CLI lock file.
@@ -118,43 +117,6 @@ jobs:
           npm --version
           uv --version
 
-      - name: Create the empty baseline scan
-        id: baseline
-        env:
-          SOCKET_SECURITY_API_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
-        run: |
-          : "${SOCKET_SECURITY_API_KEY:?SOCKET_SECURITY_API_KEY is not available to this repository or event}"
-          mkdir -p "$RUNNER_TEMP/socket" "$RUNNER_TEMP/socket-empty"
-          cd "$RUNNER_TEMP/socket-empty"
-
-          # Placeholder manifest for an empty scan.
-          echo '{"components": []}' > .socket.facts.json
-
-          socket_api() {
-            printf 'user = "%s:"\n' "$SOCKET_SECURITY_API_KEY" |
-              curl -fsS --max-time 30 -K - "$@"
-          }
-
-          org="$(socket_api "$BASE_API_URL/organizations" |
-            jq -r '.organizations | to_entries | if length == 1 then .[0].value.slug else empty end')"
-          if [ -z "$org" ]; then
-            echo '::error::The Socket API key must belong to exactly one organization.'
-            exit 3
-          fi
-
-          # tmp=true keeps this service scan out of the Socket dashboard.
-          socket_api -X POST \
-            -F '.socket.facts.json=@.socket.facts.json' \
-            "$BASE_API_URL/orgs/$org/full-scans?repo=$SCAN_REPO&branch=socket-empty-baseline&tmp=true" \
-            > "$RUNNER_TEMP/socket/baseline.json"
-
-          scan_id="$(jq -r '.id // empty' "$RUNNER_TEMP/socket/baseline.json")"
-          if [ -z "$scan_id" ]; then
-            echo '::error::Socket did not return the ID of the empty baseline scan.'
-            exit 3
-          fi
-          echo "scan_id=$scan_id" >> "$GITHUB_OUTPUT"
-
       - name: Check out the release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -179,10 +141,11 @@ jobs:
         working-directory: candidate
         env:
           SOCKET_SECURITY_API_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
-          BASELINE_SCAN_ID: ${{ steps.baseline.outputs.scan_id }}
           REACHABILITY: ${{ vars.SOCKET_REACHABILITY }}
           NPM_CONFIG_IGNORE_SCRIPTS: 'true'
         run: |
+          : "${SOCKET_SECURITY_API_KEY:?SOCKET_SECURITY_API_KEY is not available to this repository or event}"
+          mkdir -p "$RUNNER_TEMP/socket"
           # The reachability flags are kept apart: the second attempt below runs
           # the same command without them.
           reach_flags=(
@@ -194,36 +157,17 @@ jobs:
             echo '::notice::Reachability analysis is switched off by the repository variable SOCKET_REACHABILITY.'
             reach_flags=()
           fi
-          # The head scan in Socket follows one branch: main or master, else
-          # develop, else the default branch of the repository.
-          has_branch() { git show-ref --verify --quiet "refs/remotes/origin/$1"; }
-          head_branch="$REPO_DEFAULT_BRANCH"
-          if has_branch main && ! has_branch master; then
-            head_branch=main
-          elif has_branch master && ! has_branch main; then
-            head_branch=master
-          elif ! has_branch main && has_branch develop; then
-            head_branch=develop
-          fi
-          echo "Head scan branch: ${head_branch:-none}"
-          # Without --no-default-branch the CLI asks Socket to make the scan the
-          # head scan of its branch.
-          head_flags=(--no-default-branch)
-          if [ -n "$head_branch" ] && [ "$SCAN_BRANCH" = "$head_branch" ]; then
-            head_flags=(--default-branch)
-          fi
           scan() {
             timeout --kill-after=30s 5m socketcli \
               --repo "$SCAN_REPO" \
               --branch "$SCAN_BRANCH" \
               --commit-sha "$SCAN_COMMIT" \
               --target-path . \
-              --base-scan-id "$BASELINE_SCAN_ID" \
               --ignore-commit-files \
               --strict-blocking \
               --json-file "$RUNNER_TEMP/socket/report.json" \
               --summary-file "$RUNNER_TEMP/socket/summary.txt" \
-              "${head_flags[@]}" \
+              --no-default-branch \
               "${reach_flags[@]}"
           }
 
@@ -250,13 +194,11 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           STATUS: ${{ steps.scan.outputs.status }}
-          BASELINE_SCAN_ID: ${{ steps.baseline.outputs.scan_id }}
         run: |
           report="$RUNNER_TEMP/socket/report.json"
 
           compared=false
-          if [ -n "$BASELINE_SCAN_ID" ] && [ -s "$report" ] &&
-            [[ "$(jq -r '.diff_url' "$report")" == *"/diff/$BASELINE_SCAN_ID/"* ]]; then
+          if [ -s "$report" ] && [[ "$(jq -r '.diff_url' "$report")" == */diff/*/* ]]; then
             compared=true
           fi
 
@@ -285,7 +227,7 @@ jobs:
           {
             echo "## Socket release scan: $VERDICT"
             echo
-            echo "Target \`$TARGET\`, commit \`$SCAN_COMMIT\`, Socket CLI exit code \`${STATUS:-none}\`, compared with the empty baseline: \`$COMPARED\`."
+            echo "Target \`$TARGET\`, commit \`$SCAN_COMMIT\`, Socket CLI exit code \`${STATUS:-none}\`, compared with a baseline: \`$COMPARED\`."
             if [ -e "$RUNNER_TEMP/socket/reachability-fallback" ]; then
               echo
               echo 'The scan with reachability analysis produced no report. These findings are reported without it. The reason is in the log of the scan step.'

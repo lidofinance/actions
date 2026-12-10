@@ -5,29 +5,28 @@ from socket_stub import package
 from support import PR_WORKFLOW, WorkflowTestCase
 
 SCAN = "Scan the PR snapshot and update the PR comment"
-CONFIRM = "Confirm that Socket compared the scan with the empty baseline"
+CONFIRM = "Confirm that Socket compared the scan with a baseline"
 BLOCK = ("malware", "error")
 WARN = ("cve", "warn")
 
 
 class PrScanTestCase(WorkflowTestCase):
-    def scan(self, packages, head="feature", base="main", default="main", baseline=None):
+    def scan(self, packages, head="feature", base="main", default="main", head_scan=()):
+        """Scan a PR. head_scan: the packages of the repository's head scan, None for no head scan."""
         self.repository({head, base}, default)
         self.checkout(head)
+        if head_scan is not None:
+            self.stub.scans["head-scan"] = list(head_scan)
+            self.stub.head_scan_id = "head-scan"
         self.stub.next_scan = list(packages)
-        if baseline is None:
-            created = self.run_step(PR_WORKFLOW, "Create the empty baseline scan")
-            self.assertEqual(created.returncode, 0, created.log)
-            baseline = self.outputs()["scan_id"]
-        self.baseline = baseline
         return self.run_step(
-            PR_WORKFLOW, SCAN, cwd=self.candidate, BASELINE_SCAN_ID=baseline, PR_NUMBER="7",
+            PR_WORKFLOW, SCAN, cwd=self.candidate, PR_NUMBER="7",
             GH_API_TOKEN="test-token", GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/7/merge",
             GITHUB_SHA=self.commits[base], GITHUB_HEAD_REF=head, GITHUB_BASE_REF=base,
         )
 
     def confirm(self):
-        return self.run_step(PR_WORKFLOW, CONFIRM, BASELINE_SCAN_ID=self.baseline)
+        return self.run_step(PR_WORKFLOW, CONFIRM)
 
 
 class PrScanTests(PrScanTestCase):
@@ -49,12 +48,34 @@ class PrScanTests(PrScanTestCase):
         self.assertEqual(result.returncode, 1, result.log)
         self.assertEqual(self.confirm().returncode, 0)
         self.assertIn("left-pad", self.stub.comments[0])
-        self.assertIn(f"/diff/{self.baseline}/", self.report()["diff_url"])
 
-    def test_every_package_of_the_snapshot_is_reported_not_only_changed_ones(self):
-        result = self.scan([package("old", "1.0.0", BLOCK), package("other", "2.0.0", WARN)])
+    def test_pr_is_compared_with_the_head_scan_of_the_repository(self):
+        self.scan([package("left-pad", "1.0.0")], head_scan=[package("left-pad", "1.0.0")])
+        self.assertIn("/diff/head-scan/", self.report()["diff_url"])
+
+    def test_baseline_is_the_newest_scan_of_the_same_type_on_the_default_branch(self):
+        self.stub.default_branch = "develop"
+        self.scan([package("left-pad", "1.0.0")], head_scan=[package("left-pad", "1.0.0")])
+        lookups = [query for method, path, query in self.stub.requests
+                   if method == "GET" and path.endswith("/full-scans")]
+        self.assertEqual(len(lookups), 1, lookups)
+        self.assertEqual(
+            {key: lookups[0][key] for key in ("repo", "branch", "scan_type", "direction")},
+            {"repo": "test-repo", "branch": "develop", "scan_type": "socket", "direction": "desc"},
+        )
+        self.assertIn("/diff/head-scan/", self.report()["diff_url"])
+
+    def test_baseline_lookup_refused_by_socket_fails_the_scan(self):
+        self.stub.fail.add("/repos/")
+        result = self.scan([package("left-pad", "1.0.0")])
+        self.assertEqual(result.returncode, 3, result.log)
+        self.assertEqual(self.confirm().returncode, 3)
+
+    def test_repository_without_a_head_scan_is_compared_with_an_empty_scan(self):
+        result = self.scan([package("left-pad", "1.0.0", BLOCK)], head_scan=None)
         self.assertEqual(result.returncode, 1, result.log)
-        self.assertEqual(len(self.report()["new_alerts"]), 2)
+        self.assertEqual(self.confirm().returncode, 0)
+        self.assertIn("left-pad", self.stub.comments[0])
 
     def test_socket_error_fails_and_counts_as_not_scanned(self):
         self.stub.fail.add("/diff")  # both the comparison and its older fallback
@@ -69,6 +90,13 @@ class PrScanTests(PrScanTestCase):
         result = self.scan([package("left-pad", "1.0.0", BLOCK)])
         self.assertEqual(result.returncode, 1, result.log)
         self.assertEqual(self.confirm().returncode, 0)
+
+    def test_missing_api_key_fails_before_the_scan(self):
+        self.env["SOCKET_SECURITY_API_KEY"] = ""
+        result = self.scan([package("left-pad", "1.0.0")])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SOCKET_SECURITY_API_KEY is not available", result.log)
+        self.assertEqual(self.stub.created_scans(), [])
 
     def test_scan_names_the_pr_branch_commit_and_number(self):
         self.scan([package("left-pad", "1.0.0")])
@@ -97,44 +125,42 @@ class PrScanTests(PrScanTestCase):
         self.assert_not_head_scan()
 
 
-class BaselineTests(PrScanTestCase):
-    """What the empty baseline changes, compared with the head scan of the repository.
+class ExistingFindingsTests(PrScanTestCase):
+    """Findings that are in the head scan already must be reported and must block.
 
-    CLI 2.13.2 lost the findings of an updated package when it compared with the head
-    scan. These tests show what the installed CLI does in both modes.
+    CLI 2.13.2 lost the findings of an updated package in this comparison, which is
+    why the workflow used to compare with an empty scan of its own.
     """
 
-    def scan_against(self, baseline, head_packages, pr_packages):
-        self.stub.scans["head-scan"] = list(head_packages)
-        self.stub.scans["empty"] = []
-        return self.scan(pr_packages, baseline=baseline)
-
-    def test_block_on_an_updated_package_is_found_with_the_empty_baseline(self):
-        result = self.scan_against("empty", [package("lib", "1.0", BLOCK)], [package("lib", "1.1", BLOCK)])
+    def test_block_on_an_updated_package_is_found(self):
+        result = self.scan([package("lib", "1.1", BLOCK)], head_scan=[package("lib", "1.0", BLOCK)])
         self.assertEqual(result.returncode, 1, result.log)
         self.assertIn("lib", self.stub.comments[0])
 
-    def test_block_on_an_updated_package_is_found_with_the_head_scan(self):
-        result = self.scan_against("head-scan", [package("lib", "1.0", BLOCK)], [package("lib", "1.1", BLOCK)])
+    def test_block_on_an_unchanged_package_is_found(self):
+        result = self.scan([package("lib", "1.0", BLOCK)], head_scan=[package("lib", "1.0", BLOCK)])
         self.assertEqual(result.returncode, 1, result.log)
         self.assertIn("lib", self.stub.comments[0])
 
-    def test_block_on_an_unchanged_package_is_found_with_the_head_scan(self):
-        result = self.scan_against("head-scan", [package("lib", "1.0", BLOCK)], [package("lib", "1.0", BLOCK)])
-        self.assertEqual(result.returncode, 1, result.log)
-        self.assertIn("lib", self.stub.comments[0])
-
-    def test_warn_on_an_updated_package_is_listed_with_the_head_scan(self):
-        result = self.scan_against("head-scan", [package("lib", "1.0", WARN)], [package("lib", "1.1", WARN)])
+    def test_warn_on_an_updated_package_is_listed(self):
+        result = self.scan([package("lib", "1.1", WARN)], head_scan=[package("lib", "1.0", WARN)])
         self.assertEqual(result.returncode, 0, result.log)
         self.assertIn("lib", self.stub.comments[0])
 
-    def test_new_block_next_to_old_packages_is_found_with_the_head_scan(self):
-        result = self.scan_against(
-            "head-scan", [package("lib", "1.0")], [package("lib", "1.0"), package("evil", "1.0", BLOCK)]
+    def test_new_block_next_to_old_packages_is_found(self):
+        result = self.scan(
+            [package("lib", "1.0"), package("evil", "1.0", BLOCK)], head_scan=[package("lib", "1.0")]
         )
         self.assertEqual(result.returncode, 1, result.log)
         self.assertIn("evil", self.stub.comments[0])
+
+    def test_every_finding_of_the_snapshot_is_in_the_report(self):
+        result = self.scan(
+            [package("old", "1.0", BLOCK), package("kept", "2.0", WARN), package("new", "1.0", WARN)],
+            head_scan=[package("old", "0.9", BLOCK), package("kept", "2.0", WARN)],
+        )
+        self.assertEqual(result.returncode, 1, result.log)
+        self.assertEqual(sorted(alert["pkg_name"] for alert in self.report()["new_alerts"]), ["kept", "new", "old"])
 
 
 if __name__ == "__main__":

@@ -6,11 +6,10 @@
 #
 # Four things here are not obvious:
 #
-# 1. Empty baseline scan. Each run compares the PR with its own empty scan, so
-#    every finding is new and the whole snapshot is reported. Compared with the
-#    head scan of the default branch, Socket Python CLI 2.13.2 left out the
-#    findings of packages it counted as updated or replaced. CLI 2.16.1 reports
-#    them, in .github/tools/tests and in a test run against the Socket API.
+# 1. Baseline. The CLI compares the PR with the newest scan of the same type
+#    (with or without reachability) on the default branch of the repository in
+#    Socket, and with an empty scan when there is none. With --strict-blocking
+#    it also reports the findings the baseline has already, and fails on any Block.
 # 2. EVENT_ACTION=synchronize. The CLI scans only some PR actions and exits 0
 #    on the rest. Forcing one supported action keeps every PR event on the same
 #    scan path.
@@ -135,47 +134,6 @@ jobs:
           npm --version
           uv --version
 
-      - name: Create the empty baseline scan
-        id: baseline
-        env:
-          SOCKET_SECURITY_API_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
-        run: |
-          : "${SOCKET_SECURITY_API_KEY:?SOCKET_SECURITY_API_KEY is not available to this repository or event}"
-          mkdir -p "$RUNNER_TEMP/socket" "$RUNNER_TEMP/socket-empty"
-          cd "$RUNNER_TEMP/socket-empty"
-
-          # The API accepts only known manifest names. An empty facts document is
-          # the placeholder the CLI itself uses for an empty scan.
-          echo '{"components": []}' > .socket.facts.json
-
-          # curl reads the API key from stdin, so the key never appears in a
-          # process argument list.
-          socket_api() {
-            printf 'user = "%s:"\n' "$SOCKET_SECURITY_API_KEY" |
-              curl -fsS --max-time 60 -K - "$@"
-          }
-
-          org="$(socket_api "$BASE_API_URL/organizations" |
-            jq -r '.organizations | to_entries | if length == 1 then .[0].value.slug else empty end')"
-          if [ -z "$org" ]; then
-            echo '::error::The Socket API key must belong to exactly one organization.'
-            exit 3
-          fi
-
-          # tmp=true keeps this service scan out of the Socket dashboard. The CLI
-          # has no flag for it, so this one request goes to the API directly.
-          socket_api -X POST \
-            -F '.socket.facts.json=@.socket.facts.json' \
-            "$BASE_API_URL/orgs/$org/full-scans?repo=$SCAN_REPO&branch=socket-empty-baseline&tmp=true" \
-            > "$RUNNER_TEMP/socket/baseline.json"
-
-          scan_id="$(jq -r '.id // empty' "$RUNNER_TEMP/socket/baseline.json")"
-          if [ -z "$scan_id" ]; then
-            echo '::error::Socket did not return the ID of the empty baseline scan.'
-            exit 3
-          fi
-          echo "scan_id=$scan_id" >> "$GITHUB_OUTPUT"
-
       - name: Check out the PR head
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -204,13 +162,13 @@ jobs:
           SOCKET_SECURITY_API_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
           GH_API_TOKEN: ${{ github.token }}
           EVENT_ACTION: synchronize
-          BASELINE_SCAN_ID: ${{ steps.baseline.outputs.scan_id }}
           REACHABILITY: ${{ vars.SOCKET_REACHABILITY }}
           # The reachability engine downloads packages with npm. It must never run
           # their install scripts in this step, which holds both tokens.
           NPM_CONFIG_IGNORE_SCRIPTS: 'true'
         run: |
-          # --base-scan-id        compare with the empty baseline: every finding is new
+          : "${SOCKET_SECURITY_API_KEY:?SOCKET_SECURITY_API_KEY is not available to this repository or event}"
+          mkdir -p "$RUNNER_TEMP/socket"
           # --ignore-commit-files scan even when the PR touches no manifest file
           # --strict-blocking     fail on any Block, not only on new ones
           # --no-default-branch   a PR scan never becomes the head scan of a branch
@@ -239,7 +197,6 @@ jobs:
               --commit-sha "$SCAN_COMMIT" \
               --pr-number "$PR_NUMBER" \
               --target-path . \
-              --base-scan-id "$BASELINE_SCAN_ID" \
               --ignore-commit-files \
               --strict-blocking \
               --no-default-branch \
@@ -266,13 +223,11 @@ jobs:
           fi
           exit "$status"
 
-      - name: Confirm that Socket compared the scan with the empty baseline
+      - name: Confirm that Socket compared the scan with a baseline
         # A green scan step is not enough: the CLI exits 0 when it skips the scan
         # or creates a plain full scan, and it never blocks on one. Runs after a
         # Block failure too, but not after a cancel.
         if: github.event_name == 'pull_request' && !cancelled()
-        env:
-          BASELINE_SCAN_ID: ${{ steps.baseline.outputs.scan_id }}
         run: |
           report="$RUNNER_TEMP/socket/report.json"
           not_scanned() {
@@ -288,11 +243,9 @@ jobs:
           # The report holds a link to the result in Socket. Its form tells what the CLI did:
           #   compared two scans:       .../diff/<baseline scan>/<PR scan>
           #   one scan, no comparison:  .../sbom/<PR scan>
-          # Only the first form, with our baseline scan in it, counts as scanned.
           # (When Socket marks a comparison incomplete, the CLI itself exits 3.)
-          result_link="$(jq -r '.diff_url' "$report")"
-          if [[ "$result_link" != *"/diff/$BASELINE_SCAN_ID/"* ]]; then
-            not_scanned 'the CLI did not compare this scan with the empty baseline scan'
+          if [[ "$(jq -r '.diff_url' "$report")" != */diff/*/* ]]; then
+            not_scanned 'the CLI did not compare this scan with a baseline'
           fi
 
       - name: Publish the job summary

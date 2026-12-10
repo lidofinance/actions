@@ -34,7 +34,8 @@ class SocketStub:
     def __init__(self):
         self.scans = {}          # scan ID -> packages
         self.next_scan = []      # packages of the scan the CLI is about to create
-        self.head_scan_id = None  # the head scan of the repository, if it has one
+        self.head_scan_id = None  # the newest scan on the default branch, if there is one
+        self.default_branch = "main"  # the default branch of the repository in Socket
         self.requests = []       # (method, path, query as a dict)
         self.fail = set()        # path fragments answered with HTTP 500
         self.comparison_ready = True
@@ -119,11 +120,15 @@ class SocketStub:
 
                 if rest == ["full-scans"] and method == "POST":
                     scan_id = f"scan-{len(stub.scans) + 1}"
-                    # tmp=true is the empty baseline scan the workflow creates itself.
-                    stub.scans[scan_id] = [] if query.get("tmp") == "true" else stub.next_scan
+                    # tmp=true is the empty scan the CLI creates when it finds no baseline.
+                    stub.scans[scan_id] = [] if query.get("tmp", "").lower() == "true" else stub.next_scan
                     return self.reply(201, self.scan_metadata(scan_id, query))
                 if rest == ["full-scans"] and method == "GET":
-                    return self.reply(200, {"results": []})
+                    # The CLI looks for its baseline here: the newest scan of the same
+                    # type on the default branch of the repository.
+                    found = stub.head_scan_id and query.get("branch") == stub.default_branch
+                    results = [{**self.scan_metadata(stub.head_scan_id, query), "tmp": False}] if found else []
+                    return self.reply(200, {"results": results, "nextPage": None})
                 if rest == ["full-scans", "diff"]:  # the older comparison, which keeps every alert
                     before, after = query["before"], query["after"]
                     artifacts = stub.compare(before, after, all_alerts=True)
@@ -138,7 +143,7 @@ class SocketStub:
                     return self.reply(200, stub.scans[rest[1]], ndjson=True)
                 if rest[:1] == ["repos"] and method == "GET":
                     return self.reply(200, {
-                        "id": "repo-1", "slug": rest[1], "name": rest[1], "default_branch": "main",
+                        "id": "repo-1", "slug": rest[1], "name": rest[1], "default_branch": stub.default_branch,
                         "head_full_scan_id": stub.head_scan_id, "visibility": "private", "archived": False,
                     })
                 if rest[:1] == ["repos"]:
