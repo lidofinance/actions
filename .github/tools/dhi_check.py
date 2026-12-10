@@ -38,17 +38,23 @@ def base_images(lines):
     Left out: scratch, earlier build stages, and images that need an ARG with no default.
     """
     args, stages, in_stage, continues = {}, {'scratch'}, False, False
+
+    def expand(text):
+        # An unknown variable becomes "$", which IMAGE does not accept.
+        return VARIABLE.sub(lambda v: args.get(v[1] or v[2]) or v[3] or '$', text)
+
     for number, line in enumerate(lines, 1):
+        if line.lstrip().startswith('#'):  # a comment does not end or continue an instruction
+            continue
         continuation, continues = continues, line.rstrip().endswith('\\')
         if continuation:  # the rest of a multi-line instruction, for example RUN
             continue
         arg, stage = ARG.match(line), FROM.match(line)
         if arg and not in_stage:  # FROM sees only the ARGs before the first stage
-            args[arg[1]] = arg[2].strip('"\'')
+            args[arg[1]] = expand(arg[2].strip('"\''))
         elif stage:
             in_stage = True
-            # An unknown variable becomes "$", which IMAGE does not accept.
-            image = VARIABLE.sub(lambda v: args.get(v[1] or v[2]) or v[3] or '$', stage[1])
+            image = expand(stage[1])
             if IMAGE.fullmatch(image) and image.lower() not in stages:
                 yield number, image
             if stage[2]:

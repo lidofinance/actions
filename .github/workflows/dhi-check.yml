@@ -54,8 +54,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
         run: |
-          id=$(gh api --paginate "$COMMENTS?per_page=100" --jq \
-            '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- dhi-check -->"))) | .id' | head -n 1)
+          # Not piped: a failed request must stop the step, not look like "no comment yet".
+          ids=$(gh api --paginate "$COMMENTS?per_page=100" --jq \
+            '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- dhi-check -->"))) | .id')
+          id=$(head -n 1 <<<"$ids")
           if [ -f "$RUNNER_TEMP/dhi-comment.md" ]; then
             if [ -n "$id" ]; then
               gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/dhi-comment.md" --silent

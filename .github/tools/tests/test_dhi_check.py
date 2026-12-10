@@ -23,6 +23,13 @@ class BaseImageTests(unittest.TestCase):
         text = 'ARG V=24\nARG OS="alpine"\nFROM --platform=$BUILDPLATFORM node:${V}-$OS\nFROM ${X:-python:3}\n'
         self.assertEqual(images(text), [(3, 'node:24-alpine'), (4, 'python:3')])
 
+    def test_arg_defaults_can_use_earlier_args(self):
+        text = 'ARG REGISTRY=dhi.io\nARG BASE=${REGISTRY}/node:24\nARG OTHER=$MISSING/node\nFROM $BASE\nFROM $OTHER\n'
+        self.assertEqual(images(text), [(4, 'dhi.io/node:24')])
+
+    def test_comment_does_not_end_or_continue_an_instruction(self):
+        self.assertEqual(images('# note \\\nFROM a\nRUN x \\\n# note\nFROM y\nFROM b\n'), [(2, 'a'), (6, 'b')])
+
     def test_image_without_a_known_value_is_skipped(self):
         self.assertEqual(images('ARG BASE\nFROM ${BASE}\nARG LATE=x\nFROM $LATE\n'), [])
 
