@@ -86,6 +86,20 @@ class MainTests(unittest.TestCase):
     def test_no_comment_when_every_image_is_dhi(self):
         self.assertEqual(self.run_main({'Dockerfile': 'FROM dhi.io/node:24\n'}), (None, []))
 
+    def test_unreadable_file_does_not_hide_the_others(self):
+        opened = open
+
+        def fail_for_one(path, *args, **kwargs):
+            if path == 'a.Dockerfile':
+                raise PermissionError(path)
+            return opened(path, *args, **kwargs)
+
+        with mock.patch('builtins.open', fail_for_one):
+            comment, output = self.run_main({'a.Dockerfile': 'FROM x:1\n', 'b.Dockerfile': 'FROM y:1\n'})
+        self.assertIn('::notice::Skipped a.Dockerfile: PermissionError', output)
+        self.assertIn('`y:1`', comment)
+        self.assertNotIn('`x:1`', comment)
+
     def test_symlink_is_not_read(self):
         self.assertEqual(self.run_main({}, links=['Dockerfile']), (None, []))
 

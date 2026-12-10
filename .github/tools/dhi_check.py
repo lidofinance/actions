@@ -66,13 +66,18 @@ def main(comment_file):
     rows = []
     for path in dockerfiles():
         name = NOT_IN_NAME.sub('?', path)
-        with open(path, encoding='utf-8', errors='replace') as file:
-            for number, image in base_images(file):
-                if DHI.match(image):
-                    continue
-                print(f'::warning file={name},line={number},title=Not a DHI image::{image}')
-                url = f"{blob}/{quote(path, errors='surrogateescape')}#L{number}"
-                rows.append(f'> | [`{name}:{number}`]({url}) | `{image}` |')
+        try:
+            with open(path, encoding='utf-8', errors='replace') as file:
+                images = list(base_images(file))
+        except OSError as error:  # one unreadable file must not hide the others
+            print(f'::notice::Skipped {name}: {type(error).__name__}')
+            continue
+        for number, image in images:
+            if DHI.match(image):
+                continue
+            print(f'::warning file={name},line={number},title=Not a DHI image::{image}')
+            url = f"{blob}/{quote(path, errors='surrogateescape')}#L{number}"
+            rows.append(f'> | [`{name}:{number}`]({url}) | `{image}` |')
     if not rows:
         return
     comment = '\n'.join([
