@@ -28,6 +28,8 @@ FRONTEND = re.compile(
     r"(?:docker.io/)?docker/dockerfile:1(?:\.[0-9]+){0,2}"
     r"(?:@sha256:[0-9a-f]{64})?"
 )
+# dhi.io and its Lido mirror on Docker Hub.
+DHI_PREFIXES = ("dhi.io/", "lidofinance/dhi-", "docker.io/lidofinance/dhi-")
 
 
 @dataclass(frozen=True)
@@ -260,7 +262,7 @@ def check_dhi(
     try:
         references = image_references(text, build_args)
         for reference in references:
-            if reference.image.startswith("dhi.io/"):
+            if reference.image.startswith(DHI_PREFIXES):
                 continue
             exception = next(
                 (

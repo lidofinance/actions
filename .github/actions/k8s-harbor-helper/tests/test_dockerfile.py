@@ -153,6 +153,12 @@ class DhiPolicyTests(unittest.TestCase):
             with self.subTest(target=target):
                 self.assertIn("All Dockerfile image references use DHI", self.check(target))
 
+    def test_lido_mirror_of_dhi_is_allowed(self) -> None:
+        for image in ("lidofinance/dhi-node:24", "docker.io/lidofinance/dhi-python:3.12"):
+            self.dockerfile.write_text(f"FROM {image}\n")
+            with self.subTest(image=image):
+                self.assertIn("All Dockerfile image references use DHI", self.check())
+
     def test_non_dhi_warns_in_dev_and_blocks_all_other_targets(self) -> None:
         self.dockerfile.write_text("FROM nginx:alpine\n")
         self.assertIn("::warning::DHI:", self.check("dev"))
@@ -175,6 +181,8 @@ class DhiPolicyTests(unittest.TestCase):
         for image in (
             "dhi.io.attacker.example/nginx", "attacker.example/dhi.io/nginx",
             "docker.io/dhi.io/nginx", "dhi.io:5000/nginx", "scratch",
+            "attacker.example/lidofinance/dhi-node", "lidofinance/dhi", "lidofinance/node",
+            "docker.io.attacker.example/lidofinance/dhi-node", "otherorg/lidofinance/dhi-node",
         ):
             self.dockerfile.write_text(f"FROM {image}\n")
             with self.subTest(image=image), self.assertRaises(WorkflowError):

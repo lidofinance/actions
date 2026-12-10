@@ -35,7 +35,7 @@ class BaseImageTests(unittest.TestCase):
     def test_dhi_images(self):
         for image in 'dhi.io/node:24', 'lidofinance/dhi-python:3', 'docker.io/lidofinance/dhi-node:24@sha256:ab':
             self.assertTrue(dhi_check.DHI.match(image), image)
-        for image in 'node:24', 'evil.io/dhi.io/node', 'lidofinance/node':
+        for image in 'node:24', 'evil.io/dhi.io/node', 'docker.io/dhi.io/node', 'lidofinance/node':
             self.assertFalse(dhi_check.DHI.match(image), image)
 
     def test_dockerfile_names(self):

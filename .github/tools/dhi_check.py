@@ -15,7 +15,7 @@ MARKER = '<!-- dhi-check -->'  # the workflow finds its own comment by this line
 MAX_ROWS = 50
 
 DOCKERFILE = re.compile(r'(^|/)(Dockerfile(\.[^/]*)?|dockerfile|[^/]*\.[Dd]ockerfile)$')
-DHI = re.compile(r'(docker\.io/)?(dhi\.io/|lidofinance/dhi-)')
+DHI = re.compile(r'dhi\.io/|(docker\.io/)?lidofinance/dhi-')
 FROM = re.compile(r'\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?', re.I)
 ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
