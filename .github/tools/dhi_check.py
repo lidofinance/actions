@@ -23,7 +23,8 @@ ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
 HEREDOC = re.compile(r'(?:^|\s)\d*<<-?["\']?(\w+)')
 # Nothing outside these sets can break out of a Markdown code span or a workflow command.
-IMAGE = re.compile(r'[\w.:/@-]+', re.A)  # besides the variables left in it
+IMAGE = re.compile(r'[\w.:/@-]+', re.A)
+LEFT_VARIABLE = re.compile(r'\$(\w+|\{\w+\})', re.A)  # the only other text an image may keep
 NOT_IN_NAME = re.compile(r'[^\w./@ +-]', re.A)
 
 
@@ -35,36 +36,46 @@ def dockerfiles():
             if DOCKERFILE.search(path) and os.path.isfile(path) and not os.path.islink(path)]
 
 
+def instructions(lines):
+    """Yields (first line number, text) for every instruction, continued lines joined."""
+    parts, heredocs = [], []
+    for number, line in enumerate(lines, 1):
+        if heredocs:  # a heredoc body is not Dockerfile text
+            if line.strip() == heredocs[0]:
+                del heredocs[0]
+            continue
+        text = line.rstrip()
+        if not text or text.lstrip().startswith('#'):  # neither ends nor continues an instruction
+            continue
+        if not parts:
+            first = number
+        parts.append(text.removesuffix('\\'))
+        if not text.endswith('\\'):
+            text, parts = ''.join(parts), []
+            heredocs = HEREDOC.findall(text)
+            yield first, text
+
+
 def base_images(lines):
     """Yields (line number, image) for every FROM that names an image.
 
     Left out: scratch and earlier build stages. A variable without a default stays as written.
     """
-    args, stages, in_stage, continues, heredocs = {}, {'scratch'}, False, False, []
+    args, stages, in_stage = {}, {'scratch'}, False
 
     def expand(text):
         if len(text) > MAX_IMAGE:
             return '$'
         return VARIABLE.sub(lambda v: args.get(v[1] or v[2]) or v[3] or v[0], text)
 
-    for number, line in enumerate(lines, 1):
-        if heredocs and not continues:  # a heredoc body is not Dockerfile text
-            if line.strip() == heredocs[0]:
-                del heredocs[0]
-            continue
-        if line.lstrip().startswith('#'):  # a comment does not end or continue an instruction
-            continue
-        heredocs += HEREDOC.findall(line)
-        continuation, continues = continues, line.rstrip().endswith('\\')
-        if continuation:  # the rest of a multi-line instruction, for example RUN
-            continue
+    for number, line in instructions(lines):
         arg, stage = ARG.match(line), FROM.match(line)
         if arg and not in_stage:  # FROM sees only the ARGs before the first stage
             args[arg[1]] = expand(arg[2].strip('"\''))
         elif stage:
             in_stage = True
             image = expand(stage[1])
-            if IMAGE.fullmatch(VARIABLE.sub('x', image)) and image.lower() not in stages:
+            if IMAGE.fullmatch(LEFT_VARIABLE.sub('x', image)) and image.lower() not in stages:
                 yield number, image
             if stage[2]:
                 stages.add(stage[2].lower())
@@ -82,7 +93,7 @@ def is_dhi(image):
 
 def main(comment_file):
     blob = '{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/blob/{HEAD_SHA}'.format_map(os.environ)
-    rows = []
+    rows, skipped = [], False
     for path in dockerfiles():
         name = NOT_IN_NAME.sub('?', path)
         try:
@@ -90,6 +101,7 @@ def main(comment_file):
                 images = list(base_images(file))
         except OSError as error:  # one unreadable file must not hide the others
             print(f'::notice::Skipped {name}: {type(error).__name__}')
+            skipped = True
             continue
         for number, image in images:
             dhi = is_dhi(image)
@@ -101,6 +113,8 @@ def main(comment_file):
             url = f"{blob}/{quote(path, errors='surrogateescape')}#L{number}"
             rows.append(f'> | [`{name}:{number}`]({url}) | `{image}` |')
     if not rows:
+        if skipped:  # no comment file makes the workflow delete the comment
+            sys.exit('Some Dockerfiles were not read')
         return
     comment = '\n'.join([
         MARKER,

@@ -30,6 +30,13 @@ class BaseImageTests(unittest.TestCase):
     def test_comment_does_not_end_or_continue_an_instruction(self):
         self.assertEqual(images('# note \\\nFROM a\nRUN x \\\n# note\nFROM y\nFROM b\n'), [(2, 'a'), (6, 'b')])
 
+    def test_continued_from_is_read_from_its_first_line(self):
+        text = 'FROM \\\n  --platform=linux/amd64 \\\n\n  # note\n  alpine:3 \\\n  AS a\nFROM no\\\nde:1\\\n AS b\nFROM b\n'
+        self.assertEqual(images(text), [(1, 'alpine:3'), (7, 'node:1')])
+
+    def test_text_joined_from_args_cannot_leave_the_code_span(self):
+        self.assertEqual(images('ARG A=${\nARG B=X:-`|[x](y)<b>}\nFROM node$A$B\nFROM ${X:-}\n'), [])
+
     def test_variable_without_a_default_stays_as_written(self):
         text = 'ARG V\nFROM node:${V}-alpine\nARG LATE=x\nFROM $LATE\n'
         self.assertEqual(images(text), [(2, 'node:${V}-alpine'), (4, '$LATE')])
@@ -120,6 +127,11 @@ class MainTests(unittest.TestCase):
         self.assertIn('::notice::Skipped a.Dockerfile: PermissionError', output)
         self.assertIn('`y:1`', comment)
         self.assertNotIn('`x:1`', comment)
+
+    def test_no_findings_after_a_skipped_file_is_an_error(self):
+        with mock.patch('builtins.open', side_effect=PermissionError), self.assertRaises(SystemExit) as exit:
+            self.run_main({'Dockerfile': 'FROM x:1\n'})
+        self.assertTrue(exit.exception.code)
 
     def test_symlink_is_not_read(self):
         self.assertEqual(self.run_main({}, links=['Dockerfile']), (None, []))
