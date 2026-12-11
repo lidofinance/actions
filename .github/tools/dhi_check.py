@@ -2,7 +2,8 @@
 
 Run inside a repository checkout: dhi_check.py COMMENT_FILE. Prints a warning
 annotation for each image and, when there are any, writes the PR comment to
-COMMENT_FILE and to the job summary. The repository is untrusted: its files are
+COMMENT_FILE and to the job summary. An image that only a build argument can
+name gets a notice instead. The repository is untrusted: its files are
 only read, and their text reaches the output only after the checks below.
 """
 import os
@@ -14,13 +15,14 @@ from urllib.parse import quote
 MARKER = '<!-- dhi-check -->'  # the workflow finds its own comment by this line
 MAX_ROWS = 50
 
-DOCKERFILE = re.compile(r'(^|/)(Dockerfile(\.[^/]*)?|dockerfile|[^/]*\.[Dd]ockerfile)$')
-DHI = re.compile(r'dhi\.io/|(docker\.io/)?lidofinance/dhi-')
+DOCKERFILE = re.compile(r'(^|/)((Dockerfile|Containerfile)([.-][^/]*)?|dockerfile|[^/]*\.[Dd]ockerfile)$')
+DHI = ('dhi.io/', 'lidofinance/dhi-', 'docker.io/lidofinance/dhi-')  # dhi.io and its Lido mirror
 FROM = re.compile(r'\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?', re.I)
 ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
+HEREDOC = re.compile(r'(?:^|\s)\d*<<-?["\']?(\w+)')
 # Nothing outside these sets can break out of a Markdown code span or a workflow command.
-IMAGE = re.compile(r'[\w.:/@-]+', re.A)
+IMAGE = re.compile(r'[\w.:/@${}-]+', re.A)
 NOT_IN_NAME = re.compile(r'[^\w./@ +-]', re.A)
 
 
@@ -35,17 +37,21 @@ def dockerfiles():
 def base_images(lines):
     """Yields (line number, image) for every FROM that names an image.
 
-    Left out: scratch, earlier build stages, and images that need an ARG with no default.
+    Left out: scratch and earlier build stages. A variable without a default stays as written.
     """
-    args, stages, in_stage, continues = {}, {'scratch'}, False, False
+    args, stages, in_stage, continues, heredocs = {}, {'scratch'}, False, False, []
 
     def expand(text):
-        # An unknown variable becomes "$", which IMAGE does not accept.
-        return VARIABLE.sub(lambda v: args.get(v[1] or v[2]) or v[3] or '$', text)
+        return VARIABLE.sub(lambda v: args.get(v[1] or v[2]) or v[3] or v[0], text)
 
     for number, line in enumerate(lines, 1):
+        if heredocs and not continues:  # a heredoc body is not Dockerfile text
+            if line.strip() == heredocs[0]:
+                del heredocs[0]
+            continue
         if line.lstrip().startswith('#'):  # a comment does not end or continue an instruction
             continue
+        heredocs += HEREDOC.findall(line)
         continuation, continues = continues, line.rstrip().endswith('\\')
         if continuation:  # the rest of a multi-line instruction, for example RUN
             continue
@@ -61,6 +67,16 @@ def base_images(lines):
                 stages.add(stage[2].lower())
 
 
+def is_dhi(image):
+    """True or False, or None when only a build argument can tell."""
+    known = image.split('$')[0]
+    if known.startswith(DHI):
+        return True
+    if known == image or not any(prefix.startswith(known) for prefix in DHI):
+        return False
+    return None
+
+
 def main(comment_file):
     blob = '{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/blob/{HEAD_SHA}'.format_map(os.environ)
     rows = []
@@ -73,7 +89,10 @@ def main(comment_file):
             print(f'::notice::Skipped {name}: {type(error).__name__}')
             continue
         for number, image in images:
-            if DHI.match(image):
+            dhi = is_dhi(image)
+            if dhi is None:
+                print(f'::notice file={name},line={number},title=Base image set at build time::{image}')
+            if dhi is not False:
                 continue
             print(f'::warning file={name},line={number},title=Not a DHI image::{image}')
             url = f"{blob}/{quote(path, errors='surrogateescape')}#L{number}"

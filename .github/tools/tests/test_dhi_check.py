@@ -25,13 +25,18 @@ class BaseImageTests(unittest.TestCase):
 
     def test_arg_defaults_can_use_earlier_args(self):
         text = 'ARG REGISTRY=dhi.io\nARG BASE=${REGISTRY}/node:24\nARG OTHER=$MISSING/node\nFROM $BASE\nFROM $OTHER\n'
-        self.assertEqual(images(text), [(4, 'dhi.io/node:24')])
+        self.assertEqual(images(text), [(4, 'dhi.io/node:24'), (5, '$MISSING/node')])
 
     def test_comment_does_not_end_or_continue_an_instruction(self):
         self.assertEqual(images('# note \\\nFROM a\nRUN x \\\n# note\nFROM y\nFROM b\n'), [(2, 'a'), (6, 'b')])
 
-    def test_image_without_a_known_value_is_skipped(self):
-        self.assertEqual(images('ARG BASE\nFROM ${BASE}\nARG LATE=x\nFROM $LATE\n'), [])
+    def test_variable_without_a_default_stays_as_written(self):
+        text = 'ARG V\nFROM node:${V}-alpine\nARG LATE=x\nFROM $LATE\n'
+        self.assertEqual(images(text), [(2, 'node:${V}-alpine'), (4, '$LATE')])
+
+    def test_heredoc_body_is_not_read(self):
+        text = 'FROM a\nRUN <<EOF\nFROM b\nEOF\nCOPY <<-"X" <<Y /tmp/ \\\n  /x\nFROM c\n\tX\nFROM d\nY\nRUN echo $((1<<2)) << z\nFROM e\n'
+        self.assertEqual(images(text), [(1, 'a'), (12, 'e')])
 
     def test_continued_lines_and_comments_are_not_instructions(self):
         self.assertEqual(images('FROM a\nRUN psql -c "select 1 \\\nFROM users"\n# FROM b\n'), [(1, 'a')])
@@ -41,12 +46,18 @@ class BaseImageTests(unittest.TestCase):
 
     def test_dhi_images(self):
         for image in 'dhi.io/node:24', 'lidofinance/dhi-python:3', 'docker.io/lidofinance/dhi-node:24@sha256:ab':
-            self.assertTrue(dhi_check.DHI.match(image), image)
+            self.assertIs(dhi_check.is_dhi(image), True, image)
         for image in 'node:24', 'evil.io/dhi.io/node', 'docker.io/dhi.io/node', 'lidofinance/node':
-            self.assertFalse(dhi_check.DHI.match(image), image)
+            self.assertIs(dhi_check.is_dhi(image), False, image)
+
+    def test_image_with_a_build_time_variable(self):
+        for image, dhi in (('dhi.io/node:${V}', True), ('node:${V}', False), ('ghcr.io/$NAME', False),
+                           ('$BASE', None), ('${REGISTRY}/node:24', None), ('lidofinance/$NAME', None)):
+            self.assertIs(dhi_check.is_dhi(image), dhi, image)
 
     def test_dockerfile_names(self):
-        for name in 'Dockerfile', 'a/Dockerfile.k8s', 'a/api.Dockerfile', 'api.dockerfile', 'dockerfile':
+        for name in ('Dockerfile', 'a/Dockerfile.k8s', 'a/Dockerfile-node', 'a/api.Dockerfile', 'api.dockerfile',
+                     'dockerfile', 'Containerfile'):
             self.assertTrue(dhi_check.DOCKERFILE.search(name), name)
         for name in 'a/dockerfile.py', 'notDockerfile', 'Dockerfile/x':
             self.assertFalse(dhi_check.DOCKERFILE.search(name), name)
@@ -82,6 +93,12 @@ class MainTests(unittest.TestCase):
         self.assertIn('[`x?y.dockerfile:1`](https://github.com/o/r/blob/abc/x%7Cy.dockerfile#L1)', comment)
         self.assertNotIn('dhi.io', comment.replace('(`dhi.io/...`)', ''))
         self.assertIn('::warning file=Dockerfile,line=2,title=Not a DHI image::nginx:1', output)
+
+    def test_image_set_at_build_time_gets_a_notice(self):
+        comment, output = self.run_main({'Dockerfile': 'ARG BASE\nARG V\nFROM $BASE\nFROM node:$V\n'})
+        self.assertEqual(output[0], '::notice file=Dockerfile,line=3,title=Base image set at build time::$BASE')
+        self.assertIn('| `node:$V` |', comment)
+        self.assertNotIn('$BASE', comment)
 
     def test_no_comment_when_every_image_is_dhi(self):
         self.assertEqual(self.run_main({'Dockerfile': 'FROM dhi.io/node:24\n'}), (None, []))
