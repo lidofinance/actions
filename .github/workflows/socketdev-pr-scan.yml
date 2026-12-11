@@ -10,8 +10,9 @@
 #    every finding is new and the whole snapshot is reported. Compared with the
 #    head scan of the default branch, Socket Python CLI 2.13.2 left out the
 #    findings of packages it counted as updated or replaced. CLI 2.16.1 reports
-#    them, but to find a baseline itself it needs the repo:list scope, or
-#    (--base-commit-sha) a scan of the base commit made with the same --reach.
+#    them. The empty scan stays, because the CLI finds a baseline itself only
+#    with the repo:list scope, or (--base-commit-sha) when the base commit has
+#    a scan made with the same --reach setting.
 # 2. EVENT_ACTION=synchronize. The CLI scans only some PR actions and exits 0
 #    on the rest. Forcing one supported action keeps every PR event on the same
 #    scan path.

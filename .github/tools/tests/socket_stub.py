@@ -34,10 +34,8 @@ class SocketStub:
     def __init__(self):
         self.scans = {}          # scan ID -> packages
         self.next_scan = []      # packages of the scan the CLI is about to create
-        self.head_scan_id = None  # the head scan of the repository, if it has one
         self.requests = []       # (method, path, query as a dict)
         self.fail = set()        # path fragments answered with HTTP 500
-        self.comparison_ready = True
         self.comments = []       # bodies of the PR comments the CLI posted
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.url = f"http://127.0.0.1:{self._server.server_port}"
@@ -122,8 +120,6 @@ class SocketStub:
                     # tmp=true is the empty baseline scan the workflow creates itself.
                     stub.scans[scan_id] = [] if query.get("tmp") == "true" else stub.next_scan
                     return self.reply(201, self.scan_metadata(scan_id, query))
-                if rest == ["full-scans"] and method == "GET":
-                    return self.reply(200, {"results": []})
                 if rest == ["full-scans", "diff"]:  # the older comparison, which keeps every alert
                     before, after = query["before"], query["after"]
                     artifacts = stub.compare(before, after, all_alerts=True)
@@ -136,25 +132,14 @@ class SocketStub:
                     return self.reply(200, self.scan_metadata(rest[1], {}))
                 if rest[:1] == ["full-scans"] and len(rest) == 2 and method == "GET":
                     return self.reply(200, stub.scans[rest[1]], ndjson=True)
-                if rest[:1] == ["repos"] and method == "GET":
-                    return self.reply(200, {
-                        "id": "repo-1", "slug": rest[1], "name": rest[1], "default_branch": "main",
-                        "head_full_scan_id": stub.head_scan_id, "visibility": "private", "archived": False,
-                    })
-                if rest[:1] == ["repos"]:
-                    return self.reply(200, {"id": "repo-1", "slug": "test-repo", "head_full_scan_id": None})
                 if rest == ["diff-scans", "from-ids"]:
                     diff_id = f"{query['before']}..{query['after']}"
                     return self.reply(201, {"diff_scan": {"id": diff_id}})
                 if rest[:1] == ["diff-scans"] and len(rest) == 2 and method == "GET":
-                    if not stub.comparison_ready:
-                        return self.reply(202, {"status": "processing"})
                     before, after = rest[1].split("..")
                     return self.reply(200, {"diff_scan": {
                         "id": rest[1], "artifacts": stub.compare(before, after),
                     }})
-                if rest[:2] == ["settings", "security-policy"]:
-                    return self.reply(200, {"securityPolicyRules": {}})
                 return self.reply(404, {"error": {"message": f"stub: {method} {url.path}"}})
 
             def scan_metadata(self, scan_id, query):

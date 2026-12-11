@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from socket_stub import ORG, SocketStub
+from socket_stub import SocketStub
 
 ROOT = Path(__file__).resolve().parents[3]
 PR_WORKFLOW = (ROOT / ".github/workflows/socketdev-pr-scan.yml").read_text()
