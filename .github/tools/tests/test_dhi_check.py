@@ -44,10 +44,16 @@ class BaseImageTests(unittest.TestCase):
     def test_heredoc_body_is_not_read(self):
         text = 'FROM a\nRUN <<EOF\nFROM b\nEOF\nCOPY <<-"X" <<Y /tmp/ \\\n  /x\nFROM c\n\tX\nFROM d\nY\nRUN echo $((1<<2)) << z\nFROM e\n'
         self.assertEqual(images(text), [(1, 'a'), (12, 'e')])
+        text = "FROM a\nRUN <<END-1.x 2<<'E F'\nFROM b\nEND-1.x\nFROM c\nE F\nFROM d\n"
+        self.assertEqual(images(text), [(1, 'a'), (7, 'd')])
 
     def test_text_that_only_looks_like_a_heredoc(self):
         text = 'FROM a\nLABEL x="1 <<EOF"\nENV y=1 <<EOF\nRUN echo "1 <<EOF" \'2 <<X\' "\\" <<Y"\nFROM b\n'
         self.assertEqual(images(text), [(1, 'a'), (5, 'b')])
+
+    def test_quotes_and_escapes_are_read_quickly(self):
+        for text in '"' + '\\' * 5000 + ' x', '"\\"' * 50000, "'\"" * 50000 + '<<E', '<<"' * 50000:
+            self.assertEqual(images(f'FROM a\nRUN {text}\nFROM b\n'), [(1, 'a'), (3, 'b')])
 
     def test_continued_lines_and_comments_are_not_instructions(self):
         self.assertEqual(images('FROM a\nRUN psql -c "select 1 \\\nFROM users"\n# FROM b\n'), [(1, 'a')])
@@ -58,6 +64,8 @@ class BaseImageTests(unittest.TestCase):
     def test_long_text_is_skipped_quickly(self):
         for text in '$aa' * 200 + '!', '${a:-' * 100000:
             self.assertEqual(images(f'ARG A={text}\nFROM {text}\nFROM $A\n'), [])
+        grows = ''.join(f'ARG A{n}={"$A%d" % (n - 1) * 100}\n' for n in range(1, 30))
+        self.assertEqual(images(f'ARG A0={"x" * 400}\n{grows}FROM $A29\n'), [])
 
     def test_dhi_images(self):
         for image in 'dhi.io/node:24', 'lidofinance/dhi-python:3', 'docker.io/lidofinance/dhi-node:24@sha256:ab':

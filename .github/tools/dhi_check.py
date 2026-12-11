@@ -14,16 +14,16 @@ from urllib.parse import quote
 
 MARKER = '<!-- dhi-check -->'  # the workflow finds its own comment by this line
 MAX_ROWS = 50
-MAX_IMAGE = 500  # longer text is not an image name, and expanding it is slow
+MAX_IMAGE = 500  # longer text is not an image name, and expanding it is slow or huge
 
 DOCKERFILE = re.compile(r'(^|/)((Dockerfile|Containerfile)([.-][^/]*)?|dockerfile|[^/]*\.[Dd]ockerfile)$')
 DHI = ('dhi.io/', 'lidofinance/dhi-', 'docker.io/lidofinance/dhi-')  # dhi.io and its Lido mirror
 FROM = re.compile(r'\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?', re.I)
 ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
-HEREDOC = re.compile(r'(?:^|\s)\d*<<-?["\']?(\w+)')
 TAKES_HEREDOC = re.compile(r'\s*(?:ONBUILD\s+)?(?:RUN|COPY|ADD)\s', re.I)
-QUOTED = re.compile(r'''(?<![<-])(["'])(?:\\.|(?!\1).)*\1''')  # not the quoted name of a heredoc
+# One pass over an instruction: an escape, a quoted text, a heredoc with its name, or any character.
+HEREDOC = re.compile(r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?<!\S)\d*<<-?(?:"([^"<]*)"|'([^'<]*)'|([^\s"'<]+))|.''')
 # Nothing outside these sets can break out of a Markdown code span or a workflow command.
 IMAGE = re.compile(r'[\w.:/@-]+', re.A)
 LEFT_VARIABLE = re.compile(r'\$(\w+|\{\w+\})', re.A)  # the only other text an image may keep
@@ -55,7 +55,7 @@ def instructions(lines):
         if not text.endswith('\\'):
             text, parts = ''.join(parts), []
             if TAKES_HEREDOC.match(text):
-                heredocs = HEREDOC.findall(QUOTED.sub('', text))
+                heredocs = [found[found.lastindex] for found in HEREDOC.finditer(text) if found.lastindex]
             yield first, text
 
 
@@ -67,9 +67,9 @@ def base_images(lines):
     args, stages, in_stage = {}, {'scratch'}, False
 
     def expand(text):
-        if len(text) > MAX_IMAGE:
-            return '$'
-        return VARIABLE.sub(lambda v: args.get(v[1] or v[2]) or v[3] or v[0], text)
+        if len(text) <= MAX_IMAGE:
+            text = VARIABLE.sub(lambda v: args.get(v[1] or v[2]) or v[3] or v[0], text)
+        return text if len(text) <= MAX_IMAGE else '$'  # "$" alone is not an image
 
     for number, line in instructions(lines):
         arg, stage = ARG.match(line), FROM.match(line)
