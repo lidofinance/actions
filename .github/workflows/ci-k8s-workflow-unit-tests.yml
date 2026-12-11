@@ -4,7 +4,9 @@ on:
   pull_request:
     paths:
       - ".github/actions/k8s-harbor-helper/**"
+      - ".github/tools/**"
       - ".github/workflows/ci-k8s-workflow-unit-tests.yml"
+      - ".github/workflows/dhi-check.yml"
       - ".github/workflows/k8s-build-push-harbor.yml"
       - ".github/workflows/socketdev-release-scan.yml"
   push:
@@ -12,7 +14,9 @@ on:
       - main
     paths:
       - ".github/actions/k8s-harbor-helper/**"
+      - ".github/tools/**"
       - ".github/workflows/ci-k8s-workflow-unit-tests.yml"
+      - ".github/workflows/dhi-check.yml"
       - ".github/workflows/k8s-build-push-harbor.yml"
       - ".github/workflows/socketdev-release-scan.yml"
   workflow_dispatch:
@@ -43,3 +47,9 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           PYTHONPATH: .github/actions/k8s-harbor-helper
         run: python3 -m unittest discover --start-directory .github/actions/k8s-harbor-helper/tests --pattern 'test_*.py' --verbose
+
+      - name: Run DHI check tests
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover --start-directory .github/tools/tests --pattern 'test_dhi_check.py' --verbose

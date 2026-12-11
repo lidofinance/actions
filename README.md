@@ -186,22 +186,22 @@ need submodules in the Docker build require additional workflow support.
 #### DHI base-image policy
 
 Before building, the helper checks the selected Dockerfile from the isolated
-build context. It checks for `dhi.io/` references, including all
+build context. It checks for `dhi.io/` references and the Lido mirror
+`lidofinance/dhi-*` on Docker Hub, including all
 `FROM` stages, external `COPY --from` sources, and `RUN --mount=from` sources.
 References to previous local stages are allowed. Global `ARG` defaults and the
 three workflow-supplied build arguments are resolved for `FROM` instructions.
 
 Mandatory DHI enforcement is temporarily paused for every target. The check
 runs before building with `continue-on-error: true`: non-DHI references and
-unsupported syntax remain visible, but do not block publication. Policy
-preparation and artifact upload are also best-effort during this period.
+unsupported syntax remain visible, but do not block publication and are listed in the job summary.
 Allowing images without a DHI base is a temporary rollout exception, not a
 permanent relaxation of the base-image policy.
 This conservative static check currently rejects heredocs, non-default escape
 characters, custom `# syntax=` frontends, advanced variable substitutions, and
 variable image sources outside `FROM`. Use the standard Dockerfile frontend.
 This is not a provenance guarantee: it does not verify image signatures, detect
-arbitrary downloads in `RUN`, or certify registry mirrors as DHI images.
+arbitrary downloads in `RUN`, or certify other registry mirrors as DHI images.
 
 Known limitation / TODO before restoring mandatory DHI enforcement: BuildKit
 also detects alternative frontend directives such as `// syntax=...`, which
@@ -209,6 +209,10 @@ this static parser does not currently validate. A custom frontend can interpret
 the build definition differently from the checked `FROM` lines. Harden this
 boundary separately; do not treat the advisory DHI check as proof of the base
 image. See [BuildKit frontend detection](https://github.com/moby/buildkit/blob/v0.34.2/frontend/dockerfile/parser/directives.go#L117-L126).
+
+DHI exceptions are paused: the workflow does not load them, so every non-DHI
+reference is reported. The rest of this section describes the mechanism once
+it is restored.
 
 Reviewed exceptions are downloaded from `lidofinance/vex-db`, branch `main`,
 file `policy/dhi-exceptions.json`. This source is fixed in the helper's
@@ -242,8 +246,7 @@ wildcards), allowed targets, reason, and expiry date (inclusive). For example:
 
 Replace `<full-digest>` with the actual 64-character digest. Exceptions match
 the resolved reference exactly as written in the Dockerfile; prefer digest-pinned
-references. `scratch` also requires an explicit exception (or use a suitable DHI
-static base). Expired exceptions are not accepted by the check. Approved exceptions
+references. `scratch` is allowed without an exception. Expired exceptions are not accepted by the check. Approved exceptions
 are logged, and policy counts appear in the job summary. The effective policy
 and a `source.json` record (repository, branch, resolved SHA, download/fallback
 status) are uploaded as an artifact for 30 days before DHI validation. The SHA
@@ -362,8 +365,7 @@ dev remains report-only; staging/prod/critical fail closed. The key is optional
 in the workflow-call schema only to preserve that dev behavior, not to allow
 anonymous fallback for the private source.
 
-The DHI exception policy remains at `lidofinance/vex-db` and continues using
-`VEX_DB_READ_TOKEN`. It is independent of the VEX repository and the App credentials.
+The DHI exception policy is paused. It is independent of the VEX repository and the App credentials.
 
 ##### Rollout hold: Lido repository not ready
 

@@ -1,0 +1,78 @@
+# Warns in a PR comment about Dockerfile base images that are not Docker
+# Hardened Images. Selected from an organization ruleset; never blocks a merge:
+# every step has continue-on-error, so a failure only skips the comment.
+
+name: DHI
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: write # the PR comment
+
+concurrency:
+  group: dhi-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: DHI base images
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        id: repo
+        continue-on-error: true
+        timeout-minutes: 3 # under the job timeout, which would fail the check
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }} # the lines the comment links to
+          path: repo
+          persist-credentials: false
+
+      - name: Checkout the check script
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: lidofinance/actions
+          ref: ${{ github.workflow_sha }} # same commit as this workflow file
+          path: tooling
+          sparse-checkout: .github/tools/dhi_check.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Find base images that are not DHI
+        id: find
+        if: steps.repo.outcome == 'success' # an empty checkout would look like "no findings"
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: repo
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        # -I: Python must not import modules from the checked-out repository.
+        run: python3 -I "$GITHUB_WORKSPACE/tooling/.github/tools/dhi_check.py" "$RUNNER_TEMP/dhi-comment.md"
+
+      - name: Update the PR comment
+        if: github.event_name == 'pull_request' && steps.find.outcome == 'success'
+        continue-on-error: true # a fork PR has a read-only token
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENTS: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/comments
+        run: |
+          # Not piped: a failed request must stop the step, not look like "no comment yet".
+          ids=$(gh api --paginate "$COMMENTS?per_page=100" --jq \
+            '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- dhi-check -->"))) | .id')
+          id=$(head -n 1 <<<"$ids")
+          if [ -f "$RUNNER_TEMP/dhi-comment.md" ]; then
+            if [ -n "$id" ]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/dhi-comment.md" --silent
+            else
+              gh api "$COMMENTS" -F body=@"$RUNNER_TEMP/dhi-comment.md" --silent
+            fi
+          elif [ -n "$id" ]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/comments/$id"
+          fi
