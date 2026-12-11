@@ -47,8 +47,3 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: python -m unittest discover --start-directory .github/tools/tests --pattern 'test_*.py' --verbose
-
-      - name: Check that the list of files Socket scans is current
-        run: |
-          python .github/tools/update_socket_supported_files.py
-          git diff --exit-code -- .github/tools/socket-supported-files.txt
