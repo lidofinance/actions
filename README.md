@@ -425,6 +425,10 @@ The scan becomes the head scan of the repository in Socket only when the commit
 is released from `main` or `master`, whichever exists; without them from
 `develop`; otherwise from the repository's default branch.
 
+The release scan installs the Socket CLI from a commit of this repository that
+it pins by SHA. Merge a PR that changes that pin without squashing: a squash
+merge drops the pinned commit from `main`.
+
 #### Release preflight and partial-failure recovery
 
 Prod/critical preflight rejects an already-published target tag before spending

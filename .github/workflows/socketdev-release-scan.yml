@@ -82,6 +82,7 @@ jobs:
       SCAN_REPO: ${{ github.event.repository.name }}
       SCAN_BRANCH: ${{ inputs.source_branch }}
       SCAN_COMMIT: ${{ inputs.source_sha }}
+      REPO_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       TARGET: ${{ inputs.target }}
       BASE_API_URL: https://api.socket.dev/v0
       # The reachability engine (Coana CLI). Update together with the CLI lock file.
@@ -193,6 +194,24 @@ jobs:
             echo '::notice::Reachability analysis is switched off by the repository variable SOCKET_REACHABILITY.'
             reach_flags=()
           fi
+          # The head scan in Socket follows one branch: main or master, else
+          # develop, else the default branch of the repository.
+          has_branch() { git show-ref --verify --quiet "refs/remotes/origin/$1"; }
+          head_branch="$REPO_DEFAULT_BRANCH"
+          if has_branch main && ! has_branch master; then
+            head_branch=main
+          elif has_branch master && ! has_branch main; then
+            head_branch=master
+          elif ! has_branch main && has_branch develop; then
+            head_branch=develop
+          fi
+          echo "Head scan branch: ${head_branch:-none}"
+          # Without --no-default-branch the CLI asks Socket to make the scan the
+          # head scan of its branch.
+          head_flags=(--no-default-branch)
+          if [ -n "$head_branch" ] && [ "$SCAN_BRANCH" = "$head_branch" ]; then
+            head_flags=(--default-branch)
+          fi
           scan() {
             timeout --kill-after=30s 5m socketcli \
               --repo "$SCAN_REPO" \
@@ -204,7 +223,7 @@ jobs:
               --strict-blocking \
               --json-file "$RUNNER_TEMP/socket/report.json" \
               --summary-file "$RUNNER_TEMP/socket/summary.txt" \
-              --no-default-branch \
+              "${head_flags[@]}" \
               "${reach_flags[@]}"
           }
 

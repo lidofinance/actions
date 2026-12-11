@@ -50,7 +50,7 @@ class RetryTests(WorkflowTestCase):
         state = self.root / "calls.json"
         result = self.run_step(
             workflow, name, cwd=self.candidate, FAKE_CLI_PLAN=json.dumps(plan), FAKE_CLI_STATE=str(state),
-            BASELINE_SCAN_ID="base", PR_NUMBER="7", REACH_ENGINE_VERSION="1.2.3",
+            BASELINE_SCAN_ID="base", PR_NUMBER="7", REACH_ENGINE_VERSION="1.2.3", REPO_DEFAULT_BRANCH="main",
             **{"REACHABILITY": "", **env},
         )
         self.calls = json.loads(state.read_text())
@@ -194,15 +194,24 @@ class InstalledCliTests(unittest.TestCase):
         )
         self.assertEqual(pinned.returncode, 0, pinned.stderr)
         self.assertEqual(pinned.stdout, (TOOLS / "socket-python-cli.lock").read_text())
+        # A squash merge drops the pinned commit from the history of the branch.
+        ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", ref, "HEAD"], cwd=ROOT)
+        self.assertEqual(ancestor.returncode, 0, f"{ref} is not in the history of this commit")
 
 
 class ForkCheckTests(WorkflowTestCase):
-    def check(self, files):
+    def check(self, files, renamed=()):
         bin_dir = self.root / "bin"
         bin_dir.mkdir(exist_ok=True)
-        (self.root / "pr-files.txt").write_text("".join(f"{name}\n" for name in files))
+        listed = [{"filename": name} for name in files]
+        listed += [{"filename": new, "previous_filename": old} for old, new in renamed]
+        (self.root / "pr-files.json").write_text(json.dumps(listed))
+        # gh applies the --jq filter of the step to the list of files.
         gh = bin_dir / "gh"
-        gh.write_text(f'#!/bin/sh\ncat "{self.root}/pr-files.txt"\n')
+        gh.write_text(
+            '#!/bin/sh\nwhile [ "$1" != --jq ]; do shift; done\n'
+            f'exec jq -r "$2" "{self.root}/pr-files.json"\n'
+        )
         gh.chmod(gh.stat().st_mode | stat.S_IEXEC)
         self.path = f"{bin_dir}:{self.path}"
         return self.run_step(
@@ -228,6 +237,11 @@ class ForkCheckTests(WorkflowTestCase):
                 self.assertEqual(result.returncode, 1, result.log)
                 self.assertIn(f"::error::Dependency manifest changed: {manifest}", result.log)
                 self.assertIn("push this branch to test-owner/test-repo", result.log)
+
+    def test_pr_that_renames_a_manifest_away_fails(self):
+        result = self.check(["README.md"], renamed=[("apps/web/package.json", "apps/web/package.json.bak")])
+        self.assertEqual(result.returncode, 1, result.log)
+        self.assertIn("::error::Dependency manifest changed: apps/web/package.json", result.log)
 
     def test_pr_too_large_to_list_fails(self):
         result = self.check([f"docs/{number}.md" for number in range(3000)])

@@ -16,7 +16,7 @@ class ReleaseScanTests(WorkflowTestCase):
         # The release run itself starts on the default branch, whatever is released.
         result = self.run_step(
             RELEASE_WORKFLOW, "Scan the release commit", cwd=self.candidate,
-            BASELINE_SCAN_ID=self.baseline,
+            BASELINE_SCAN_ID=self.baseline, REPO_DEFAULT_BRANCH=default,
             GITHUB_REF=f"refs/heads/{default}", GITHUB_SHA=self.commits[default],
             GITHUB_EVENT_NAME="workflow_dispatch", **env,
         )
@@ -27,21 +27,42 @@ class ReleaseScanTests(WorkflowTestCase):
         self.run_step(RELEASE_WORKFLOW, "Decide the verdict", STATUS=self.status, BASELINE_SCAN_ID=self.baseline)
         return self.outputs()["verdict"]
 
-    # The regular scan of the default branch owns the head scan: a release never replaces it.
+    def assert_head_scan(self, expected):
+        scan = self.created_scan()
+        self.assertEqual(
+            (scan["make_default_branch"], scan["set_as_pending_head"]), (str(expected), str(expected)), scan
+        )
 
-    def test_release_is_never_the_head_scan(self):
-        cases = [
-            (["main", "develop"], "develop", "main"), (["main", "develop"], "develop", "develop"),
-            (["master", "develop"], "develop", "master"), (["develop", "feature"], "develop", "develop"),
-            (["main"], "main", "main"), (["main", "release"], "main", "release"),
-        ]
-        for branches, default, release_from in cases:
-            with self.subTest(default=default, release_from=release_from):
-                self.setUp()
-                self.scan(branches, default, release_from)
-                scan = self.created_scan()
-                self.assertEqual((scan["make_default_branch"], scan["set_as_pending_head"]), ("False", "False"), scan)
-                self.doCleanups()
+    # Which release becomes the head scan of the repository in Socket.
+
+    def test_release_from_main_is_the_head_scan(self):
+        self.scan(["main", "develop"], "develop", "main")
+        self.assert_head_scan(True)
+
+    def test_release_from_develop_is_not_the_head_scan_when_main_exists(self):
+        # develop is the default branch in GitHub here, as in most of our repositories.
+        self.scan(["main", "develop"], "develop", "develop")
+        self.assert_head_scan(False)
+
+    def test_release_from_master_is_the_head_scan(self):
+        self.scan(["master", "develop"], "develop", "master")
+        self.assert_head_scan(True)
+
+    def test_release_from_develop_is_the_head_scan_without_main_and_master(self):
+        self.scan(["develop", "feature"], "develop", "develop")
+        self.assert_head_scan(True)
+
+    def test_default_branch_is_the_head_scan_when_main_and_master_both_exist(self):
+        self.scan(["main", "master"], "master", "master")
+        self.assert_head_scan(True)
+
+    def test_main_is_not_the_head_scan_when_master_also_exists_and_is_default(self):
+        self.scan(["main", "master"], "master", "main")
+        self.assert_head_scan(False)
+
+    def test_release_from_another_branch_is_not_the_head_scan(self):
+        self.scan(["main", "release"], "main", "release")
+        self.assert_head_scan(False)
 
     def test_scan_names_the_released_branch_and_commit(self):
         self.scan(["main", "develop"], "develop", "main")
