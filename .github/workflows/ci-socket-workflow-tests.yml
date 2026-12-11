@@ -1,0 +1,40 @@
+name: Test Socket workflows
+
+on:
+  pull_request:
+    paths:
+      - ".github/tools/**"
+      - ".github/workflows/ci-socket-workflow-tests.yml"
+      - ".github/workflows/socketdev-pr-scan.yml"
+      - ".github/workflows/socketdev-release-scan.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Check the Socket workflows against the pinned CLI
+    runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # a test reads the lock file of the commit the release scan pins
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install the hash-pinned Socket CLI
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: \
+            -r .github/tools/socket-python-cli.lock
+
+      - name: Run the tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python .github/tools/tests/test_socket_workflows.py --verbose

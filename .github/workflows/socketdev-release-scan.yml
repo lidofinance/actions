@@ -86,15 +86,15 @@ jobs:
       TARGET: ${{ inputs.target }}
       BASE_API_URL: https://api.socket.dev/v0
       # The reachability engine (Coana CLI). Update together with the CLI lock file.
-      REACH_ENGINE_VERSION: 15.15.2
+      REACH_ENGINE_VERSION: 15.15.12
     steps:
       - name: Check out the scanner lock file from the central repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: lidofinance/actions
-          # The commit that holds the lock file of Socket Python CLI 2.13.2.
+          # The commit that holds the lock file of Socket Python CLI 2.16.1.
           # Update it together with the lock file.
-          ref: d582517d791477f5ca5719782b7a49a6af71a9ba
+          ref: dbd377660c4f657293c8888c5e4e7a579319839a
           path: tooling
           sparse-checkout: .github/tools
           persist-credentials: false
@@ -206,23 +206,13 @@ jobs:
             head_branch=develop
           fi
           echo "Head scan branch: ${head_branch:-none}"
-          head_flags=()
+          # Without --no-default-branch the CLI asks Socket to make the scan the
+          # head scan of its branch.
+          head_flags=(--no-default-branch)
           if [ -n "$head_branch" ] && [ "$SCAN_BRANCH" = "$head_branch" ]; then
             head_flags=(--default-branch)
           fi
-          # Two variables of the workflow run are replaced, for the CLI only.
-          #
-          # GITHUB_REF: when it names the default branch, the CLI marks the scan
-          # as a default-branch scan by itself, even without --default-branch.
-          # A value that is not a branch switches this off, so only the flag
-          # above decides.
-          #
-          # GITHUB_SHA: the commit the workflow run started on. In a release by
-          # tag the run starts on a branch and the tag commit is scanned, so
-          # the two differ, and the CLI would send the author and message of
-          # the wrong commit.
           scan() {
-            GITHUB_REF=refs/tags/socket-release-scan GITHUB_SHA="$SCAN_COMMIT" \
             timeout --kill-after=30s 5m socketcli \
               --repo "$SCAN_REPO" \
               --branch "$SCAN_BRANCH" \
