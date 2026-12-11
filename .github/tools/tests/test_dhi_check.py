@@ -44,6 +44,10 @@ class BaseImageTests(unittest.TestCase):
     def test_text_that_is_not_an_image_name_is_skipped(self):
         self.assertEqual(images('FROM a`b\nFROM a|b\nFROM [x](y)\nFROM {{ item.image }}\nFROM a${b\n'), [])
 
+    def test_long_text_is_skipped_quickly(self):
+        for text in '$aa' * 200 + '!', '${a:-' * 100000:
+            self.assertEqual(images(f'ARG A={text}\nFROM {text}\nFROM $A\n'), [])
+
     def test_dhi_images(self):
         for image in 'dhi.io/node:24', 'lidofinance/dhi-python:3', 'docker.io/lidofinance/dhi-node:24@sha256:ab':
             self.assertIs(dhi_check.is_dhi(image), True, image)

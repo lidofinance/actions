@@ -14,6 +14,7 @@ from urllib.parse import quote
 
 MARKER = '<!-- dhi-check -->'  # the workflow finds its own comment by this line
 MAX_ROWS = 50
+MAX_IMAGE = 500  # longer text is not an image name, and expanding it is slow
 
 DOCKERFILE = re.compile(r'(^|/)((Dockerfile|Containerfile)([.-][^/]*)?|dockerfile|[^/]*\.[Dd]ockerfile)$')
 DHI = ('dhi.io/', 'lidofinance/dhi-', 'docker.io/lidofinance/dhi-')  # dhi.io and its Lido mirror
@@ -22,7 +23,7 @@ ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
 HEREDOC = re.compile(r'(?:^|\s)\d*<<-?["\']?(\w+)')
 # Nothing outside these sets can break out of a Markdown code span or a workflow command.
-IMAGE = re.compile(r'(?:[\w.:/@-]|\$\w+|\$\{\w+\})+', re.A)
+IMAGE = re.compile(r'[\w.:/@-]+', re.A)  # besides the variables left in it
 NOT_IN_NAME = re.compile(r'[^\w./@ +-]', re.A)
 
 
@@ -42,6 +43,8 @@ def base_images(lines):
     args, stages, in_stage, continues, heredocs = {}, {'scratch'}, False, False, []
 
     def expand(text):
+        if len(text) > MAX_IMAGE:
+            return '$'
         return VARIABLE.sub(lambda v: args.get(v[1] or v[2]) or v[3] or v[0], text)
 
     for number, line in enumerate(lines, 1):
@@ -61,7 +64,7 @@ def base_images(lines):
         elif stage:
             in_stage = True
             image = expand(stage[1])
-            if IMAGE.fullmatch(image) and image.lower() not in stages:
+            if IMAGE.fullmatch(VARIABLE.sub('x', image)) and image.lower() not in stages:
                 yield number, image
             if stage[2]:
                 stages.add(stage[2].lower())
