@@ -22,7 +22,7 @@ ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
 HEREDOC = re.compile(r'(?:^|\s)\d*<<-?["\']?(\w+)')
 # Nothing outside these sets can break out of a Markdown code span or a workflow command.
-IMAGE = re.compile(r'[\w.:/@${}-]+', re.A)
+IMAGE = re.compile(r'(?:[\w.:/@-]|\$\w+|\$\{\w+\})+', re.A)
 NOT_IN_NAME = re.compile(r'[^\w./@ +-]', re.A)
 
 

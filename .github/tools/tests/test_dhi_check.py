@@ -42,7 +42,7 @@ class BaseImageTests(unittest.TestCase):
         self.assertEqual(images('FROM a\nRUN psql -c "select 1 \\\nFROM users"\n# FROM b\n'), [(1, 'a')])
 
     def test_text_that_is_not_an_image_name_is_skipped(self):
-        self.assertEqual(images('FROM a`b\nFROM a|b\nFROM [x](y)\n'), [])
+        self.assertEqual(images('FROM a`b\nFROM a|b\nFROM [x](y)\nFROM {{ item.image }}\nFROM a${b\n'), [])
 
     def test_dhi_images(self):
         for image in 'dhi.io/node:24', 'lidofinance/dhi-python:3', 'docker.io/lidofinance/dhi-node:24@sha256:ab':
