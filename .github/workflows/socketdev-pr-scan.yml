@@ -63,21 +63,25 @@ jobs:
           # One file name pattern per line; update_socket_supported_files.py rewrites it.
           PATTERNS: tooling/.github/tools/socket-supported-files.txt
         run: |
-          # A renamed file counts under both names: a manifest renamed away is a change too.
+          # One line per file. A renamed file has both names: a manifest renamed away is a change too.
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
-            --jq '.[] | .filename, (.previous_filename // empty)' > files.txt
+            --jq '.[] | [.filename, (.previous_filename // empty)] | @tsv' > files.txt
           python3 - <<'EOF'
           import fnmatch, os, sys
 
-          patterns = open(os.environ['PATTERNS']).read().lower().splitlines()
-          files = open('files.txt').read().splitlines()
+          patterns = open(os.environ['PATTERNS']).read().lower().split()
+          if not patterns:
+              print('::error::The list of files Socket scans is empty.')
+              sys.exit(1)
+          entries = open('files.txt').read().splitlines()
+          files = [name for entry in entries for name in entry.split('\t')]
           # A pattern matches the end of a path, in any directory.
           manifests = [f for f in files
                        if any(fnmatch.fnmatch('/' + f.lower(), '*/' + p) for p in patterns)]
           for f in manifests:
               print(f'::error::Dependency manifest changed: {f}')
           # GitHub lists at most 3000 files of a PR, so a larger PR is not fully checked.
-          if manifests or len(files) >= 3000:
+          if manifests or len(entries) >= 3000:
               print('::error::Socket cannot scan a PR from a fork. A maintainer has to push this branch to '
                     f"{os.environ['GITHUB_REPOSITORY']} and open the PR from there.")
               sys.exit(1)

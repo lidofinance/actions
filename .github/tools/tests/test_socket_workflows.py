@@ -66,7 +66,7 @@ class InstalledCliTests(unittest.TestCase):
 
 
 class ForkCheckTests(unittest.TestCase):
-    def check(self, files, renamed=()):
+    def check(self, files, renamed=(), patterns=TOOLS / "socket-supported-files.txt"):
         """Run the fork check on a PR with these files; gh is replaced by jq over a fixed list."""
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
@@ -81,7 +81,7 @@ class ForkCheckTests(unittest.TestCase):
             cwd=root, capture_output=True, text=True,
             env={
                 "PATH": f"{root}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "test-owner/test-repo",
-                "PR_NUMBER": "7", "PATTERNS": str(TOOLS / "socket-supported-files.txt"),
+                "PR_NUMBER": "7", "PATTERNS": str(patterns),
             },
         )
 
@@ -102,6 +102,13 @@ class ForkCheckTests(unittest.TestCase):
 
     def test_pr_too_large_to_list_fails(self):
         self.assertEqual(self.check([f"docs/{number}.md" for number in range(3000)]).returncode, 1)
+
+    def test_renamed_file_counts_once(self):
+        result = self.check([], renamed=[(f"docs/old{number}.md", f"docs/new{number}.md") for number in range(1500)])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_empty_list_of_patterns_fails(self):
+        self.assertEqual(self.check(["README.md"], patterns=os.devnull).returncode, 1)
 
 
 if __name__ == "__main__":
