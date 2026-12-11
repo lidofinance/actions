@@ -177,10 +177,10 @@ class DhiPolicyTests(unittest.TestCase):
         self.check("dev")
         self.assertIn("> - `Dockerfile line 1: invalid image reference 'a'b|[x](y)'`\n", self.summary.read_text())
 
-    def test_registry_lookalikes_and_scratch_are_not_implicitly_allowed(self) -> None:
+    def test_registry_lookalikes_are_not_implicitly_allowed(self) -> None:
         for image in (
             "dhi.io.attacker.example/nginx", "attacker.example/dhi.io/nginx",
-            "docker.io/dhi.io/nginx", "dhi.io:5000/nginx", "scratch",
+            "docker.io/dhi.io/nginx", "dhi.io:5000/nginx", "scratchy",
             "attacker.example/lidofinance/dhi-node", "lidofinance/dhi", "lidofinance/node",
             "docker.io.attacker.example/lidofinance/dhi-node", "otherorg/lidofinance/dhi-node",
         ):
@@ -225,9 +225,8 @@ class DhiPolicyTests(unittest.TestCase):
         self.set_exceptions(self.exception(expires="2026-10-16"))
         self.check()
 
-    def test_scratch_can_be_explicitly_excepted(self) -> None:
+    def test_scratch_is_allowed(self) -> None:
         self.dockerfile.write_text("FROM scratch\n")
-        self.set_exceptions(self.exception(image="scratch"))
         self.check()
 
     def test_parsing_failures_warn_only_in_dev_and_cannot_be_excepted(self) -> None:

@@ -262,7 +262,8 @@ def check_dhi(
     try:
         references = image_references(text, build_args)
         for reference in references:
-            if reference.image.startswith(DHI_PREFIXES):
+            # scratch is the empty image: there is nothing to harden.
+            if reference.image.startswith(DHI_PREFIXES) or reference.image == "scratch":
                 continue
             exception = next(
                 (
