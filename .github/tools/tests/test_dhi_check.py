@@ -45,6 +45,10 @@ class BaseImageTests(unittest.TestCase):
         text = 'FROM a\nRUN <<EOF\nFROM b\nEOF\nCOPY <<-"X" <<Y /tmp/ \\\n  /x\nFROM c\n\tX\nFROM d\nY\nRUN echo $((1<<2)) << z\nFROM e\n'
         self.assertEqual(images(text), [(1, 'a'), (12, 'e')])
 
+    def test_text_that_only_looks_like_a_heredoc(self):
+        text = 'FROM a\nLABEL x="1 <<EOF"\nENV y=1 <<EOF\nRUN echo "1 <<EOF" \'2 <<X\' "\\" <<Y"\nFROM b\n'
+        self.assertEqual(images(text), [(1, 'a'), (5, 'b')])
+
     def test_continued_lines_and_comments_are_not_instructions(self):
         self.assertEqual(images('FROM a\nRUN psql -c "select 1 \\\nFROM users"\n# FROM b\n'), [(1, 'a')])
 
@@ -108,8 +112,14 @@ class MainTests(unittest.TestCase):
     def test_image_set_at_build_time_gets_a_notice(self):
         comment, output = self.run_main({'Dockerfile': 'ARG BASE\nARG V\nFROM $BASE\nFROM node:$V\n'})
         self.assertEqual(output[0], '::notice file=Dockerfile,line=3,title=Base image set at build time::$BASE')
-        self.assertIn('| `node:$V` |', comment)
-        self.assertNotIn('$BASE', comment)
+        warning, note = comment.split('> [!NOTE]')
+        self.assertIn('| `node:$V` |', warning)
+        self.assertIn('[`Dockerfile:3`](https://github.com/o/r/blob/abc/Dockerfile#L3) | `$BASE` |', note)
+
+    def test_only_images_set_at_build_time_still_get_a_comment(self):
+        comment, _ = self.run_main({'Dockerfile': 'ARG BASE\nFROM $BASE\n'})
+        self.assertTrue(comment.startswith(dhi_check.MARKER + '\n> [!NOTE]'))
+        self.assertNotIn('[!WARNING]', comment)
 
     def test_no_comment_when_every_image_is_dhi(self):
         self.assertEqual(self.run_main({'Dockerfile': 'FROM dhi.io/node:24\n'}), (None, []))

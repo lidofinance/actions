@@ -3,7 +3,7 @@
 Run inside a repository checkout: dhi_check.py COMMENT_FILE. Prints a warning
 annotation for each image and, when there are any, writes the PR comment to
 COMMENT_FILE and to the job summary. An image that only a build argument can
-name gets a notice instead. The repository is untrusted: its files are
+name is listed apart, as not checked. The repository is untrusted: its files are
 only read, and their text reaches the output only after the checks below.
 """
 import os
@@ -22,6 +22,8 @@ FROM = re.compile(r'\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?', re
 ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
 HEREDOC = re.compile(r'(?:^|\s)\d*<<-?["\']?(\w+)')
+TAKES_HEREDOC = re.compile(r'\s*(?:ONBUILD\s+)?(?:RUN|COPY|ADD)\s', re.I)
+QUOTED = re.compile(r'''(?<![<-])(["'])(?:\\.|(?!\1).)*\1''')  # not the quoted name of a heredoc
 # Nothing outside these sets can break out of a Markdown code span or a workflow command.
 IMAGE = re.compile(r'[\w.:/@-]+', re.A)
 LEFT_VARIABLE = re.compile(r'\$(\w+|\{\w+\})', re.A)  # the only other text an image may keep
@@ -52,7 +54,8 @@ def instructions(lines):
         parts.append(text.removesuffix('\\'))
         if not text.endswith('\\'):
             text, parts = ''.join(parts), []
-            heredocs = HEREDOC.findall(text)
+            if TAKES_HEREDOC.match(text):
+                heredocs = HEREDOC.findall(QUOTED.sub('', text))
             yield first, text
 
 
@@ -91,9 +94,14 @@ def is_dhi(image):
     return None
 
 
+def table(rows):
+    more = [f'>\n> …and {len(rows) - MAX_ROWS} more.'] if len(rows) > MAX_ROWS else []
+    return ['>', '> | Dockerfile | Image |', '> |---|---|', *rows[:MAX_ROWS], *more, '>']
+
+
 def main(comment_file):
     blob = '{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}/blob/{HEAD_SHA}'.format_map(os.environ)
-    rows, skipped = [], False
+    rows, unchecked, skipped = [], [], False
     for path in dockerfiles():
         name = NOT_IN_NAME.sub('?', path)
         try:
@@ -105,34 +113,38 @@ def main(comment_file):
             continue
         for number, image in images:
             dhi = is_dhi(image)
-            if dhi is None:
-                print(f'::notice file={name},line={number},title=Base image set at build time::{image}')
-            if dhi is not False:
+            if dhi:
                 continue
-            print(f'::warning file={name},line={number},title=Not a DHI image::{image}')
+            level, title, found = ('notice', 'Base image set at build time', unchecked) if dhi is None \
+                else ('warning', 'Not a DHI image', rows)
+            print(f'::{level} file={name},line={number},title={title}::{image}')
             url = f"{blob}/{quote(path, errors='surrogateescape')}#L{number}"
-            rows.append(f'> | [`{name}:{number}`]({url}) | `{image}` |')
-    if not rows:
+            found.append(f'> | [`{name}:{number}`]({url}) | `{image}` |')
+    if not rows and not unchecked:
         if skipped:  # no comment file makes the workflow delete the comment
             sys.exit('Some Dockerfiles were not read')
         return
-    comment = '\n'.join([
-        MARKER,
-        '> [!WARNING]',
-        '> ### 🐳 Base images that are not Docker Hardened Images',
-        '>',
-        '> | Dockerfile | Image |',
-        '> |---|---|',
-        *rows[:MAX_ROWS],
-        *([f'>\n> …and {len(rows) - MAX_ROWS} more.'] if len(rows) > MAX_ROWS else []),
-        '>',
-        '> Please move them to [Docker Hardened Images](https://docs.docker.com/dhi/) (`dhi.io/...`).'
-        ' This check does not block the merge.',
-        '',
-    ])
+    comment = [MARKER]
+    if rows:
+        comment += [
+            '> [!WARNING]',
+            '> ### 🐳 Base images that are not Docker Hardened Images',
+            *table(rows),
+            '> Please move them to [Docker Hardened Images](https://docs.docker.com/dhi/) (`dhi.io/...`).'
+            ' This check does not block the merge.',
+            '',
+        ]
+    if unchecked:
+        comment += [
+            '> [!NOTE]',
+            '> ### 🐳 Base images set at build time',
+            *table(unchecked),
+            '> They were not checked. A default in `ARG` lets this check read the image.',
+            '',
+        ]
     for target in comment_file, os.environ['GITHUB_STEP_SUMMARY']:
         with open(target, 'a', encoding='utf-8') as file:
-            file.write(comment)
+            file.write('\n'.join(comment))
 
 
 if __name__ == '__main__':
