@@ -99,7 +99,7 @@ class WorkflowTestCase(unittest.TestCase):
         return json.loads((self.runner_temp / "socket/report.json").read_text())
 
     def created_scan(self):
-        """Parameters of the one scan the CLI created (not its empty baseline)."""
-        scans = [query for query in self.stub.created_scans() if query.get("tmp", "").lower() != "true"]
+        """Parameters of the one scan the CLI created (not the empty baseline)."""
+        scans = [query for query in self.stub.created_scans() if query.get("tmp") != "true"]
         self.assertEqual(len(scans), 1, scans)
         return scans[0]

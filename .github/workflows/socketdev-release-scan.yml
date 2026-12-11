@@ -117,6 +117,43 @@ jobs:
           npm --version
           uv --version
 
+      - name: Create the empty baseline scan
+        id: baseline
+        env:
+          SOCKET_SECURITY_API_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
+        run: |
+          : "${SOCKET_SECURITY_API_KEY:?SOCKET_SECURITY_API_KEY is not available to this repository or event}"
+          mkdir -p "$RUNNER_TEMP/socket" "$RUNNER_TEMP/socket-empty"
+          cd "$RUNNER_TEMP/socket-empty"
+
+          # Placeholder manifest for an empty scan.
+          echo '{"components": []}' > .socket.facts.json
+
+          socket_api() {
+            printf 'user = "%s:"\n' "$SOCKET_SECURITY_API_KEY" |
+              curl -fsS --max-time 30 -K - "$@"
+          }
+
+          org="$(socket_api "$BASE_API_URL/organizations" |
+            jq -r '.organizations | to_entries | if length == 1 then .[0].value.slug else empty end')"
+          if [ -z "$org" ]; then
+            echo '::error::The Socket API key must belong to exactly one organization.'
+            exit 3
+          fi
+
+          # tmp=true keeps this service scan out of the Socket dashboard.
+          socket_api -X POST \
+            -F '.socket.facts.json=@.socket.facts.json' \
+            "$BASE_API_URL/orgs/$org/full-scans?repo=$SCAN_REPO&branch=socket-empty-baseline&tmp=true" \
+            > "$RUNNER_TEMP/socket/baseline.json"
+
+          scan_id="$(jq -r '.id // empty' "$RUNNER_TEMP/socket/baseline.json")"
+          if [ -z "$scan_id" ]; then
+            echo '::error::Socket did not return the ID of the empty baseline scan.'
+            exit 3
+          fi
+          echo "scan_id=$scan_id" >> "$GITHUB_OUTPUT"
+
       - name: Check out the release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,11 +178,10 @@ jobs:
         working-directory: candidate
         env:
           SOCKET_SECURITY_API_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
+          BASELINE_SCAN_ID: ${{ steps.baseline.outputs.scan_id }}
           REACHABILITY: ${{ vars.SOCKET_REACHABILITY }}
           NPM_CONFIG_IGNORE_SCRIPTS: 'true'
         run: |
-          : "${SOCKET_SECURITY_API_KEY:?SOCKET_SECURITY_API_KEY is not available to this repository or event}"
-          mkdir -p "$RUNNER_TEMP/socket"
           # The reachability flags are kept apart: the second attempt below runs
           # the same command without them.
           reach_flags=(
@@ -163,6 +199,7 @@ jobs:
               --branch "$SCAN_BRANCH" \
               --commit-sha "$SCAN_COMMIT" \
               --target-path . \
+              --base-scan-id "$BASELINE_SCAN_ID" \
               --ignore-commit-files \
               --strict-blocking \
               --json-file "$RUNNER_TEMP/socket/report.json" \
@@ -194,11 +231,13 @@ jobs:
         if: ${{ !cancelled() }}
         env:
           STATUS: ${{ steps.scan.outputs.status }}
+          BASELINE_SCAN_ID: ${{ steps.baseline.outputs.scan_id }}
         run: |
           report="$RUNNER_TEMP/socket/report.json"
 
           compared=false
-          if [ -s "$report" ] && [[ "$(jq -r '.diff_url' "$report")" == */diff/*/* ]]; then
+          if [ -n "$BASELINE_SCAN_ID" ] && [ -s "$report" ] &&
+            [[ "$(jq -r '.diff_url' "$report")" == *"/diff/$BASELINE_SCAN_ID/"* ]]; then
             compared=true
           fi
 
@@ -227,7 +266,7 @@ jobs:
           {
             echo "## Socket release scan: $VERDICT"
             echo
-            echo "Target \`$TARGET\`, commit \`$SCAN_COMMIT\`, Socket CLI exit code \`${STATUS:-none}\`, compared with a baseline: \`$COMPARED\`."
+            echo "Target \`$TARGET\`, commit \`$SCAN_COMMIT\`, Socket CLI exit code \`${STATUS:-none}\`, compared with the empty baseline: \`$COMPARED\`."
             if [ -e "$RUNNER_TEMP/socket/reachability-fallback" ]; then
               echo
               echo 'The scan with reachability analysis produced no report. These findings are reported without it. The reason is in the log of the scan step.'

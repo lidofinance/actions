@@ -6,15 +6,17 @@ from support import RELEASE_WORKFLOW, WorkflowTestCase
 
 
 class ReleaseScanTests(WorkflowTestCase):
-    def scan(self, branches, default, release_from, packages=(), head_scan=(), **env):
+    def scan(self, branches, default, release_from, packages=(), **env):
         self.repository(branches, default)
         self.checkout(release_from)
-        self.stub.scans["head-scan"] = list(head_scan)
-        self.stub.head_scan_id = "head-scan"
         self.stub.next_scan = list(packages)
+        baseline = self.run_step(RELEASE_WORKFLOW, "Create the empty baseline scan")
+        self.assertEqual(baseline.returncode, 0, baseline.log)
+        self.baseline = self.outputs()["scan_id"]
         # The release run itself starts on the default branch, whatever is released.
         result = self.run_step(
             RELEASE_WORKFLOW, "Scan the release commit", cwd=self.candidate,
+            BASELINE_SCAN_ID=self.baseline,
             GITHUB_REF=f"refs/heads/{default}", GITHUB_SHA=self.commits[default],
             GITHUB_EVENT_NAME="workflow_dispatch", **env,
         )
@@ -22,7 +24,7 @@ class ReleaseScanTests(WorkflowTestCase):
         return result
 
     def verdict(self):
-        self.run_step(RELEASE_WORKFLOW, "Decide the verdict", STATUS=self.status)
+        self.run_step(RELEASE_WORKFLOW, "Decide the verdict", STATUS=self.status, BASELINE_SCAN_ID=self.baseline)
         return self.outputs()["verdict"]
 
     # The regular scan of the default branch owns the head scan: a release never replaces it.
@@ -67,19 +69,15 @@ class ReleaseScanTests(WorkflowTestCase):
         self.scan(["main"], "main", "main", [package("left-pad", "1.0.0", ("malware", "error"))])
         self.assertEqual(self.status, "1")
         self.assertEqual(self.verdict(), "block")
-        self.assertIn("/diff/head-scan/", self.report()["diff_url"])
+        self.assertIn(f"/diff/{self.baseline}/", self.report()["diff_url"])
 
-    def test_block_that_is_in_the_head_scan_already_blocks(self):
-        block = ("malware", "error")
-        self.scan(["main"], "main", "main", [package("lib", "1.1", block)], head_scan=[package("lib", "1.0", block)])
-        self.assertEqual(self.status, "1")
-        self.assertEqual(self.verdict(), "block")
-
-    def test_missing_api_key_is_not_scanned(self):
-        self.env["SOCKET_SECURITY_API_KEY"] = ""
-        result = self.scan(["main"], "main", "main")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.stub.created_scans(), [])
+    def test_socket_error_is_not_scanned(self):
+        self.repository(["main"], "main")
+        self.checkout("main")
+        self.stub.fail.add("/full-scans")
+        baseline = self.run_step(RELEASE_WORKFLOW, "Create the empty baseline scan")
+        self.assertNotEqual(baseline.returncode, 0)
+        self.assertNotIn("scan_id", self.outputs())
 
     def test_failed_comparison_is_not_scanned(self):
         self.stub.fail.add("/diff")  # both the comparison and its older fallback

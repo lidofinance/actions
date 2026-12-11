@@ -50,7 +50,7 @@ class RetryTests(WorkflowTestCase):
         state = self.root / "calls.json"
         result = self.run_step(
             workflow, name, cwd=self.candidate, FAKE_CLI_PLAN=json.dumps(plan), FAKE_CLI_STATE=str(state),
-            PR_NUMBER="7", REACH_ENGINE_VERSION="1.2.3",
+            BASELINE_SCAN_ID="base", PR_NUMBER="7", REACH_ENGINE_VERSION="1.2.3",
             **{"REACHABILITY": "", **env},
         )
         self.calls = json.loads(state.read_text())
@@ -119,7 +119,7 @@ class VerdictTests(WorkflowTestCase):
         socket.mkdir(exist_ok=True)
         if diff_url is not None:
             (socket / "report.json").write_text(json.dumps({"diff_url": diff_url}))
-        result = self.run_step(RELEASE_WORKFLOW, "Decide the verdict", STATUS=status)
+        result = self.run_step(RELEASE_WORKFLOW, "Decide the verdict", STATUS=status, BASELINE_SCAN_ID="base")
         return self.outputs()["verdict"], result.returncode
 
     def test_release_verdicts(self):
@@ -137,16 +137,16 @@ class VerdictTests(WorkflowTestCase):
                 self.doCleanups()
 
     def test_pr_scan_without_a_comparison_counts_as_not_scanned(self):
-        name = "Confirm that Socket compared the scan with a baseline"
+        name = "Confirm that Socket compared the scan with the empty baseline"
         socket = self.runner_temp / "socket"
         socket.mkdir()
-        self.assertEqual(self.run_step(PR_WORKFLOW, name).returncode, 3)
+        self.assertEqual(self.run_step(PR_WORKFLOW, name, BASELINE_SCAN_ID="base").returncode, 3)
         (socket / "report.json").write_text('{"diff_url": "https://socket.dev/dashboard/org/o/sbom/new"}')
-        self.assertEqual(self.run_step(PR_WORKFLOW, name).returncode, 3)
-        (socket / "report.json").write_text('{"diff_url": null}')
-        self.assertEqual(self.run_step(PR_WORKFLOW, name).returncode, 3)
+        self.assertEqual(self.run_step(PR_WORKFLOW, name, BASELINE_SCAN_ID="base").returncode, 3)
+        (socket / "report.json").write_text('{"diff_url": "https://socket.dev/dashboard/org/o/diff/other/new"}')
+        self.assertEqual(self.run_step(PR_WORKFLOW, name, BASELINE_SCAN_ID="base").returncode, 3)
         (socket / "report.json").write_text('{"diff_url": "https://socket.dev/dashboard/org/o/diff/base/new"}')
-        self.assertEqual(self.run_step(PR_WORKFLOW, name).returncode, 0)
+        self.assertEqual(self.run_step(PR_WORKFLOW, name, BASELINE_SCAN_ID="base").returncode, 0)
 
 
 class InstalledCliTests(unittest.TestCase):
