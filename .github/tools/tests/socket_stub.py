@@ -9,7 +9,6 @@ import json
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 ORG = "test-org"
 SUPPORTED_FILES = {"npm": {"packagejson": {"pattern": "package.json"}}}
