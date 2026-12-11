@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   test:
-    name: Test the scan steps with the pinned Socket CLI
+    name: Check the Socket workflows against the pinned CLI
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
     timeout-minutes: 10
     steps:
@@ -42,7 +42,6 @@ jobs:
           python -m pip install --require-hashes --only-binary=:all: \
             -r .github/tools/socket-python-cli.lock
 
-      # The scan steps run against a local stand-in for the Socket API: no secrets, no real scans.
       - name: Run the tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
