@@ -7,14 +7,6 @@ on:
       - ".github/workflows/ci-socket-workflow-tests.yml"
       - ".github/workflows/socketdev-pr-scan.yml"
       - ".github/workflows/socketdev-release-scan.yml"
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/tools/**"
-      - ".github/workflows/ci-socket-workflow-tests.yml"
-      - ".github/workflows/socketdev-pr-scan.yml"
-      - ".github/workflows/socketdev-release-scan.yml"
   workflow_dispatch:
 
 permissions:
