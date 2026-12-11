@@ -246,8 +246,7 @@ wildcards), allowed targets, reason, and expiry date (inclusive). For example:
 
 Replace `<full-digest>` with the actual 64-character digest. Exceptions match
 the resolved reference exactly as written in the Dockerfile; prefer digest-pinned
-references. `scratch` also requires an explicit exception (or use a suitable DHI
-static base). Expired exceptions are not accepted by the check. Approved exceptions
+references. `scratch` is allowed without an exception. Expired exceptions are not accepted by the check. Approved exceptions
 are logged, and policy counts appear in the job summary. The effective policy
 and a `source.json` record (repository, branch, resolved SHA, download/fallback
 status) are uploaded as an artifact for 30 days before DHI validation. The SHA
