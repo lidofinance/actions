@@ -1,7 +1,7 @@
 # Socket dependency scan of a release commit. Called from
 # k8s-build-push-harbor.yml between its "validate" and "publish" jobs.
 #
-# Verdicts: "pass", "block", "not-scanned". Report-only for now.
+# Verdicts: "pass", "block", "not-scanned". Any verdict but "pass" stops the release.
 
 name: Socket release scan
 
@@ -72,7 +72,6 @@ jobs:
     if: ${{ needs.switch.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
     timeout-minutes: 17
-    continue-on-error: true # report-only for now
     defaults:
       run:
         shell: bash
@@ -281,7 +280,7 @@ jobs:
           echo "compared=$compared" >> "$GITHUB_OUTPUT"
 
           if [ "$verdict" != pass ]; then
-            echo "::warning::Socket verdict is \"$verdict\". The scan is report-only, the release continues."
+            echo "::error::Socket verdict is \"$verdict\". The release is stopped."
             exit 1
           fi
 
