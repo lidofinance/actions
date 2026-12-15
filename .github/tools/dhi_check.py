@@ -17,6 +17,7 @@ MARKER = '<!-- dhi-check -->'  # the workflow finds its own comment by this line
 MAX_ROWS = 50
 MAX_TABLE = 25000  # characters: two tables stay under the size GitHub allows for a comment
 MAX_IMAGE = 500  # longer text is not an image name, and expanding it is slow or huge
+MAX_STAGES = 100  # no real Dockerfile has more named stages; keeps the comparison with them fast
 
 DOCKERFILE = re.compile(r'(^|/)((Dockerfile|Containerfile)([.-][^/]*)?|dockerfile|[^/]*\.[Dd]ockerfile)$')
 DHI = ('dhi.io/', 'lidofinance/dhi-', 'docker.io/lidofinance/dhi-')  # dhi.io and its Lido mirror
@@ -33,6 +34,7 @@ HEREDOC = re.compile(r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?<!\S)\d*<<(-?)(?:"([^"<
 # Nothing outside these sets can break out of a Markdown code span or a workflow command.
 IMAGE = re.compile(r'[\w.:/@-]+', re.A)
 LEFT_VARIABLE = re.compile(r'\$(?:\w+|\{\w+\})', re.A)  # the only other text an image may keep
+STAGE_NAME = re.compile(r'[a-z0-9_.-]+')
 NOT_IN_NAME = re.compile(r'[^\w./@ +-]', re.A)
 
 
@@ -89,9 +91,12 @@ def base_images(lines):
         """True for a name such as build-${TARGETARCH} when a stage such as build-amd64 exists."""
         parts = LEFT_VARIABLE.split(image.lower())
         first, last = parts[0], parts[-1]
-        return len(parts) > 1 and bool(first or last) and any(
+        # The text must start as the stage name does, and hold nothing a stage name cannot.
+        if len(parts) == 1 or not first or not STAGE_NAME.fullmatch(''.join(parts)) or len(stages) > MAX_STAGES:
+            return False
+        return any(
             len(name) >= len(first) + len(last) and name.startswith(first) and name.endswith(last)
-            for name in stages)
+            for name in stages if name != 'scratch')
 
     for number, line in instructions(lines):
         arg, stage = ARG.match(line), FROM.match(line)

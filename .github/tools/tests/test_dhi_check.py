@@ -72,7 +72,19 @@ class BaseImageTests(unittest.TestCase):
             'ARG TARGETARCH\nFROM dhi.io/go:1 AS build-amd64\nFROM build-${TARGETARCH}\n'
             'FROM ${TARGETARCH}-amd64\nFROM other-${TARGETARCH}\nFROM $TARGETARCH\n'
         )
-        self.assertEqual(images(text), [(2, 'dhi.io/go:1'), (5, 'other-${TARGETARCH}'), (6, '$TARGETARCH')])
+        self.assertEqual(images(text), [
+            (2, 'dhi.io/go:1'), (4, '${TARGETARCH}-amd64'), (5, 'other-${TARGETARCH}'), (6, '$TARGETARCH'),
+        ])
+
+    def test_text_that_cannot_name_a_stage_is_still_an_image(self):
+        text = 'FROM dhi.io/go:1 AS build-amd64\nFROM build-${A}.evil.io/nginx:${T}\nFROM s${X}\nFROM build-${A}:1\n'
+        self.assertEqual(images(text), [
+            (1, 'dhi.io/go:1'), (2, 'build-${A}.evil.io/nginx:${T}'), (3, 's${X}'), (4, 'build-${A}:1'),
+        ])
+
+    def test_many_stages_are_read_quickly(self):
+        text = 'ARG X\n' + ''.join(f'FROM a$X AS q{n}\n' for n in range(20000))
+        self.assertEqual(len(images(text)), 20000)
 
     def test_heredoc_body_is_not_read(self):
         text = 'FROM a\nRUN <<EOF\nFROM b\nEOF\nCOPY <<-"X" <<Y /tmp/ \\\n  /x\nFROM c\n\tX\nFROM d\nY\nRUN echo $((1<<2)) << z\nFROM e\n'
