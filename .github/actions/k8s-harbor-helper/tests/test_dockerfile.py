@@ -86,6 +86,39 @@ class DockerfileReferencesTests(unittest.TestCase):
             'ARG BASE=alpine:3\nFROM $BASE\n'
         ), ["dhi.io/node:22", "dhi.io/node:22"])
 
+    def test_text_is_cut_into_lines_words_and_flags_as_buildkit_cuts_it(self) -> None:
+        for text in (
+            'RUN echo \\\\\nFROM busybox:1\n',  # two backslashes do not continue a line
+            'RUN echo \\\u00a0\nFROM busybox:1\n',  # nor does a backslash before other whitespace
+            'RUN echo \\\x0b\nFROM busybox:1\n',
+            'RUN echo \\\n\x1c\nFROM busybox:1\n',  # \x1c is not whitespace: the RUN ends there
+            'COPY --link\x0b--from=busybox:1 /a /b\n',  # flags are split at \v, \f
+            'COPY --chown=1\u00a0--from=busybox:1 /a /b\n',  # and at the bytes 0x85 and 0xa0
+            'COPY --chown=1\\\n  --from=busybox:1 /a /b\n',  # a continued line keeps its indent
+            "COPY --'fr\\om'=busybox:1 /a /b\n",  # a backslash escapes inside quotes too
+            'RUN --mount="type=bind,fr\\om=busybox:1,target=/x" true\n',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    self.images('FROM dhi.io/nginx:1\n' + text), ["dhi.io/nginx:1", "busybox:1"]
+                )
+        # One ARG may declare several variables.
+        self.assertEqual(self.images(
+            'ARG BASE=dhi.io/nginx:1\nARG X=1 BASE=busybox:1\nFROM $BASE\n'
+        ), ["busybox:1"])
+        # A number names a stage in COPY --from, and an image in RUN --mount.
+        self.assertEqual(self.images(
+            'FROM dhi.io/nginx:1\nCOPY --from=0 /a /b\nRUN --mount=from=0,target=/m true\n'
+        ), ["dhi.io/nginx:1", "0"])
+
+    def test_standard_frontend_is_accepted_in_every_directive_form(self) -> None:
+        for directive in (
+            '# syntax=docker/dockerfile:1', '// syntax=docker/dockerfile:1.7',
+            '# syntax=docker/dockerfile:1 \t',
+        ):
+            with self.subTest(directive=directive):
+                self.assertEqual(self.images(f'{directive}\nFROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"])
+
     def test_unsupported_or_ambiguous_syntax_fails_closed(self) -> None:
         for text in (
             'FROM $MISSING\n',
@@ -95,6 +128,14 @@ class DockerfileReferencesTests(unittest.TestCase):
             '# escape=`\nFROM dhi.io/nginx:1\n',
             '# syntax=attacker/frontend:1\nFROM dhi.io/nginx:1\n',
             '\ufeff# syntax=attacker/frontend:1\nFROM dhi.io/nginx:1\n',
+            '# syntax=attacker/frontend:1 docker/dockerfile:1\nFROM dhi.io/nginx:1\n',
+            '# syntax=docker/dockerfile:1\rx\nFROM dhi.io/nginx:1\n',
+            '# syntax=dockerzio/docker/dockerfile:1\nFROM dhi.io/nginx:1\n',
+            '// syntax=attacker/frontend:1\nFROM dhi.io/nginx:1\n',
+            '#!/bin/sh\n//SYNTAX = attacker/frontend:1\nFROM dhi.io/nginx:1\n',
+            '{"syntax": "attacker/frontend:1"}\n',
+            'FROM dhi.io/nginx:1\rFROM busybox:1\n',
+            'ARG --x BASE=busybox:1\nFROM dhi.io/nginx:1\n',
             'FROM dhi.io/nginx:1\nCOPY --from=99 /bin/a /bin/a\n',
             'ARG BASE=dhi.io/node:22\nFROM $BASE\nARG BASE=nginx\n'
             'RUN --mount=from=${BASE},target=/test echo test\n',

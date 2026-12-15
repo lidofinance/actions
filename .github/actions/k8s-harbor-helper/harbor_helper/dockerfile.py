@@ -6,7 +6,6 @@ that cannot be resolved safely is rejected rather than silently ignored.
 
 from __future__ import annotations
 
-import csv
 import json
 import re
 import shlex
@@ -25,9 +24,22 @@ IMAGE = re.compile(
     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?(?:@sha256:[0-9a-f]{64})?"
 )
 FRONTEND = re.compile(
-    r"(?:docker.io/)?docker/dockerfile:1(?:\.[0-9]+){0,2}"
+    r"(?:docker\.io/)?docker/dockerfile:1(?:\.[0-9]+){0,2}"
     r"(?:@sha256:[0-9a-f]{64})?"
 )
+# The text is cut into lines, words and flags by the rules of BuildKit's own
+# parser, so that this check reads what the build reads.
+# Whitespace for Go's unicode.IsSpace; str.strip() alone also strips \x1c-\x1f.
+GO_SPACE = (
+    "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
+# The same test on single bytes: that is how BuildKit splits instruction flags.
+FLAG_SPACE = "\t\n\v\f\r \x85\xa0"
+WORD_BREAK = re.compile(r"[\t\v\f\r ]+")
+# A line continues when it ends with one backslash, not with two.
+CONTINUATION = re.compile(r"(?<!\\)\\[ \t]*$")
+DIRECTIVE = re.compile(r"(?:#|//)\s*(escape|syntax)\s*=\s*(.*)", re.I | re.S)
 # dhi.io and its Lido mirror on Docker Hub.
 DHI_PREFIXES = ("dhi.io/", "lidofinance/dhi-", "docker.io/lidofinance/dhi-")
 
@@ -53,42 +65,164 @@ def _expand(value: str, variables: Mapping[str, str], line: int) -> str:
 
 
 def _instructions(text: str) -> list[tuple[int, str, str]]:
+    """Joins continued lines and splits off the instruction name, as BuildKit does."""
     instructions = []
-    pending = ""
-    start = 0
     # Docker also strips a UTF-8 BOM before interpreting parser directives.
-    for number, raw in enumerate(text.removeprefix("\ufeff").splitlines(), 1):
-        line = raw.strip()
+    lines = [raw.rstrip("\r") for raw in text.removeprefix("\ufeff").split("\n")]
+    number = 0
+    while number < len(lines):
+        start = number + 1
+        line = lines[number].lstrip(GO_SPACE)
+        number += 1
+        _check_directive(line)
         if not line or line.startswith("#"):
-            directive = re.fullmatch(r"#\s*(escape|syntax)\s*=\s*(\S+)\s*", line, re.I)
-            if directive:
-                key, value = directive.groups()
-                if key.lower() == "escape" and value != "\\":
-                    raise WorkflowError(
-                        "DHI check supports only the default Dockerfile escape"
-                    )
-                if key.lower() == "syntax" and FRONTEND.fullmatch(value) is None:
-                    raise WorkflowError("DHI check requires the standard Dockerfile frontend")
             continue
-        if not pending:
-            start = number
-        continued = line.endswith("\\")
-        pending += line[:-1] if continued else line
+        pending, continued = CONTINUATION.subn("", line)
+        while continued and number < len(lines):
+            line = lines[number]
+            number += 1
+            _check_directive(line)
+            # Comments and empty lines inside a continued instruction are skipped.
+            if line.lstrip(GO_SPACE)[:1] in ("", "#"):
+                continue
+            line, continued = CONTINUATION.subn("", line)
+            pending += line  # with its indent
         if continued:
-            continue
+            raise WorkflowError("Dockerfile ends with an unfinished continuation")
         # Reject heredocs instead of mistaking their bodies for instructions.
         if "<<" in pending or "\x00" in pending:
             raise WorkflowError(
                 f"Dockerfile line {start}: heredocs or NUL bytes are not supported by the DHI check"
             )
-        parts = pending.split(None, 1)
+        parts = WORD_BREAK.split(pending.strip(GO_SPACE), 1)
         if len(parts) != 2:
             raise WorkflowError(f"Dockerfile line {start}: missing instruction arguments")
         instructions.append((start, parts[0].upper(), parts[1]))
-        pending = ""
-    if pending:
-        raise WorkflowError("Dockerfile ends with an unfinished continuation")
     return instructions
+
+
+def _check_directive(line: str) -> None:
+    # BuildKit also reads "// syntax=", and takes the value up to the first space.
+    directive = DIRECTIVE.fullmatch(line.strip())
+    if directive:
+        key, value = directive[1].lower(), directive[2].rstrip(" \t\n\f\r")
+        if key == "escape" and value != "\\":
+            raise WorkflowError("DHI check supports only the default Dockerfile escape")
+        if key == "syntax" and FRONTEND.fullmatch(value.split(" ")[0]) is None:
+            raise WorkflowError("DHI check requires the standard Dockerfile frontend")
+
+
+def _flags(value: str) -> tuple[list[str], str]:
+    """Splits off the leading --flags: BuildKit's extractBuilderFlags, which works on bytes."""
+    data = value.encode()
+    flags, word, quote, blank_ok, phase = [], "", "", False, "spaces"
+    position = 0
+    while position < len(data):
+        char = chr(data[position])
+        position += 1
+        if phase == "spaces":
+            if char in FLAG_SPACE:
+                continue
+            if char != "-" or data[position:position + 1] != b"-":
+                return flags, data[position - 1:].decode(errors="replace")
+            phase = "word"
+        if phase == "word":
+            if char in FLAG_SPACE:
+                phase = "spaces"
+                if word == "--":
+                    return flags, data[position - 1:].decode(errors="replace")
+                if blank_ok or word:
+                    flags.append(word)
+                word, blank_ok = "", False
+            elif char in "'\"":
+                quote, blank_ok, phase = char, True, "quote"
+            elif char != "\\":
+                word += char
+            elif position < len(data):
+                word += chr(data[position])
+                position += 1
+        elif char == quote:  # from here on: inside quotes
+            phase = "word"
+        elif char != "\\":
+            word += char
+        elif position < len(data):
+            word += chr(data[position])
+            position += 1
+        else:
+            phase = "word"
+    if phase != "spaces" and word != "--" and (blank_ok or word):
+        flags.append(word)
+    return flags, ""
+
+
+def _words(value: str) -> list[str]:
+    """Splits ARG arguments: BuildKit's parseWords. Quotes and escapes stay in the words."""
+    words, word, quote, blank_ok, phase = [], "", "", False, "spaces"
+    position = 0
+    while position < len(value):
+        char = value[position]
+        position += 1
+        if phase == "spaces":
+            if char in GO_SPACE:
+                continue
+            phase = "word"
+        if phase == "word":
+            if char in GO_SPACE:
+                phase = "spaces"
+                if blank_ok or word:
+                    words.append(word)
+                word, blank_ok = "", False
+                continue
+            if char in "'\"":
+                quote, blank_ok, phase = char, True, "quote"
+            if char == "\\":
+                if position == len(value):
+                    continue
+                word += char
+                char = value[position]
+                position += 1
+            word += char
+            continue
+        if char == quote:
+            phase = "word"
+        if char == "\\" and quote != "'":
+            if position == len(value):
+                phase = "word"
+                continue
+            word += char
+            char = value[position]
+            position += 1
+        word += char
+    if phase != "spaces" and (blank_ok or word):
+        words.append(word)
+    return words
+
+
+def _mount_options(value: str, line: int) -> list[str]:
+    """Splits a --mount value: the CSV rules of BuildKit's csvvalue.Fields."""
+    error = WorkflowError(f"Dockerfile line {line}: invalid Dockerfile flags")
+    options = []
+    while True:
+        if not value.startswith('"'):
+            option, comma, value = value.partition(",")
+            if '"' in option:
+                raise error
+        else:
+            option, value = "", value[1:]
+            while True:
+                text, quote, value = value.partition('"')
+                if not quote:
+                    raise error
+                option += text
+                if not value.startswith('"'):
+                    break
+                option, value = option + '"', value[1:]
+            comma, value = value[:1], value[1:]
+            if comma not in ("", ","):
+                raise error
+        options.append(option)
+        if not comma:
+            return options
 
 
 def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageReference]:
@@ -108,7 +242,7 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
             )
         if image.lower() in aliases:
             return
-        if allow_index and image.isdecimal():
+        if allow_index and re.fullmatch(r"[0-9]+", image):
             if int(image) >= stages:
                 raise WorkflowError(f"Dockerfile line {line}: invalid stage index {image}")
             return
@@ -117,34 +251,45 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
         references.append(ImageReference(image, line, instruction))
 
     for line, instruction, value in _instructions(text):
-        if instruction == "ARG" and stages == 0:
-            name, separator, default = value.partition("=")
-            name = name.strip()
-            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+        if instruction not in {"ARG", "FROM", "COPY", "ADD", "RUN"}:
+            continue
+        flags, value = _flags(value)
+        if instruction == "ARG":
+            if stages:
+                continue
+            if flags:
                 raise WorkflowError(f"Dockerfile line {line}: invalid global ARG")
-            if name in build_args:
-                variables[name] = build_args[name]
-            elif separator:
-                # Docker ARG defaults may be quoted, but are never executed.
-                try:
-                    words = shlex.split(default)
-                except ValueError as error:
-                    raise WorkflowError(f"Dockerfile line {line}: invalid ARG default") from error
-                variables[name] = _expand(" ".join(words), variables, line)
+            # One ARG may declare several variables.
+            for word in _words(value):
+                name, separator, default = word.partition("=")
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+                    raise WorkflowError(f"Dockerfile line {line}: invalid global ARG")
+                if name in build_args:
+                    variables[name] = build_args[name]
+                elif separator:
+                    # Docker ARG defaults may be quoted, but are never executed.
+                    try:
+                        words = shlex.split(default)
+                    except ValueError as error:
+                        raise WorkflowError(
+                            f"Dockerfile line {line}: invalid ARG default"
+                        ) from error
+                    variables[name] = _expand(" ".join(words), variables, line)
             continue
 
-        if instruction not in {"FROM", "COPY", "ADD", "RUN"}:
-            continue
         if instruction == "FROM":
+            words = WORD_BREAK.split(value.strip(GO_SPACE))
+            if len(words) not in {1, 3} or any(
+                not flag.startswith("--platform=") for flag in flags
+            ):
+                raise WorkflowError(f"Dockerfile line {line}: unsupported FROM syntax")
             try:
-                words = shlex.split(value)
+                base = shlex.split(words[0])
             except ValueError as error:
                 raise WorkflowError(f"Dockerfile line {line}: invalid FROM") from error
-            if words and words[0].startswith("--platform="):
-                words.pop(0)
-            if not words or len(words) not in {1, 3}:
-                raise WorkflowError(f"Dockerfile line {line}: unsupported FROM syntax")
-            add(words[0], line, instruction)
+            if len(base) != 1:
+                raise WorkflowError(f"Dockerfile line {line}: invalid FROM")
+            add(base[0], line, instruction)
             if len(words) == 3:
                 if (
                     words[1].upper() != "AS"
@@ -157,33 +302,23 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
 
         # Only leading Dockerfile flags are relevant; shell commands and JSON
         # bodies are not interpreted. --from and --mount need --flag=value.
-        lexer = shlex.shlex(value, posix=True)
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        try:
-            for flag in lexer:
-                if not flag.startswith("--"):
-                    break
-                key, separator, argument = flag.partition("=")
-                key = key.lower()
-                if not separator:
-                    if key in {"--from", "--mount"}:
-                        raise WorkflowError(
-                            f"Dockerfile line {line}: unsupported Dockerfile flag {flag}"
-                        )
-                    continue  # a flag without a value, such as COPY --link
-                if key == "--from" and instruction in {"COPY", "ADD"}:
-                    add(argument, line, instruction, allow_index=True)
-                if key == "--mount" and instruction == "RUN":
-                    options = next(
-                        csv.reader([argument], strict=True, skipinitialspace=True)
+        for flag in flags:
+            key, separator, argument = flag.partition("=")
+            key = key.lower()
+            if not separator:
+                if key in {"--from", "--mount"}:
+                    raise WorkflowError(
+                        f"Dockerfile line {line}: unsupported Dockerfile flag {flag}"
                     )
-                    for option in options:
-                        name, _, source = option.partition("=")
-                        if name.strip().lower() == "from":
-                            add(source, line, instruction, allow_index=True)
-        except (ValueError, csv.Error) as error:
-            raise WorkflowError(f"Dockerfile line {line}: invalid Dockerfile flags") from error
+                continue  # a flag without a value, such as COPY --link
+            if key == "--from" and instruction in {"COPY", "ADD"}:
+                add(argument, line, instruction, allow_index=True)
+            if key == "--mount" and instruction == "RUN":
+                for option in _mount_options(argument, line):
+                    name, _, source = option.partition("=")
+                    # BuildKit takes a number here as an image name, not as a stage.
+                    if name.strip().lower() == "from":
+                        add(source, line, instruction)
     if stages == 0:
         raise WorkflowError("Dockerfile has no FROM instruction")
     return references
@@ -256,7 +391,8 @@ def check_dhi(
         for name in ("BUILD_VERSION", "BUILD_BRANCH", "BUILD_COMMIT")
     }
     try:
-        text = Path(required(environment, "DOCKERFILE")).read_text()
+        # Not read_text(): it would turn a lone "\r" into a line break.
+        text = Path(required(environment, "DOCKERFILE")).read_bytes().decode()
     except (OSError, UnicodeError) as error:
         raise WorkflowError("Cannot read Dockerfile for DHI validation") from error
     findings = []
