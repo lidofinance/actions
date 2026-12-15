@@ -43,6 +43,22 @@ class BaseImageTests(unittest.TestCase):
         text = 'ARG V\nFROM node:${V}-alpine\nARG LATE=x\nFROM $LATE\n'
         self.assertEqual(images(text), [(2, 'node:${V}-alpine'), (4, '$LATE')])
 
+    def test_copy_and_mount_sources_are_images(self):
+        text = (
+            'FROM node:24 AS build\n'
+            'COPY --from=BUILD /a /b\n'
+            'COPY --chown=1:1 --from=ghcr.io/astral-sh/uv:0.8 /uv /bin/\n'
+            'ADD --from=0 /x /y\n'
+            'RUN --mount=type=cache,target=/c --mount=type=bind,from=dhi.io/busybox,target=/b true\n'
+            'COPY /src --from=node:20 /dst\n'
+            'RUN echo --mount=from=alpine\n'
+            'COPY --from=$IMG /a /b\n'
+            'COPY --from=`x` /a /b\n'
+        )
+        self.assertEqual(images(text), [
+            (1, 'node:24'), (3, 'ghcr.io/astral-sh/uv:0.8'), (5, 'dhi.io/busybox'), (8, '$IMG'), (9, None),
+        ])
+
     def test_heredoc_body_is_not_read(self):
         text = 'FROM a\nRUN <<EOF\nFROM b\nEOF\nCOPY <<-"X" <<Y /tmp/ \\\n  /x\nFROM c\n\tX\nFROM d\nY\nRUN echo $((1<<2)) << z\nFROM e\n'
         self.assertEqual(images(text), [(1, 'a'), (12, 'e')])

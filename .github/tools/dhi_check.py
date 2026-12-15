@@ -22,6 +22,10 @@ DHI = ('dhi.io/', 'lidofinance/dhi-', 'docker.io/lidofinance/dhi-')  # dhi.io an
 FROM = re.compile(r'\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?', re.I)
 ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
+# The leading flags of COPY, ADD and RUN, and the images they read, as the release check reads them.
+FLAGS = re.compile(r'\s*(COPY|ADD|RUN)((?:\s+--\S+)+)', re.I)
+COPY_FROM = re.compile(r'(?<!\S)--from=(\S+)', re.I)
+MOUNT_FROM = re.compile(r'(?<!\S)--mount=(?:\S*,)?from=([^\s,]+)', re.I)
 TAKES_HEREDOC = re.compile(r'\s*(?:ONBUILD\s+)?(?:RUN|COPY|ADD)\s', re.I)
 # One pass over an instruction: an escape, a quoted text, a heredoc with its name, or any character.
 HEREDOC = re.compile(r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?<!\S)\d*<<(-?)(?:"([^"<]*)"|'([^'<]*)'|([^\s"'<]+))|.''')
@@ -64,9 +68,10 @@ def instructions(lines):
 
 
 def base_images(lines):
-    """Yields (line number, image) for every FROM that names an image.
+    """Yields (line number, image) for every FROM, COPY --from and RUN --mount from= that names an image.
 
-    Left out: scratch and earlier build stages. A variable without a default stays as written.
+    Left out: scratch, earlier build stages and stage numbers. A variable without a default stays
+    as written; outside FROM, variables are not expanded.
     The image is None when its text cannot be read.
     """
     args, stages, in_stage = {}, {'scratch'}, False
@@ -87,6 +92,11 @@ def base_images(lines):
                 yield number, image if IMAGE.fullmatch(LEFT_VARIABLE.sub('x', image)) else None
             if stage[2]:
                 stages.add(stage[2].lower())
+        elif in_stage and (flags := FLAGS.match(line)):
+            for image in (MOUNT_FROM if flags[1].upper() == 'RUN' else COPY_FROM).findall(flags[2]):
+                image = image.strip('"\'')
+                if image.lower() not in stages and not image.isdecimal():
+                    yield number, image if IMAGE.fullmatch(LEFT_VARIABLE.sub('x', image)) else None
 
 
 def is_dhi(image):
