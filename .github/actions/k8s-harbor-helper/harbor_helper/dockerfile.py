@@ -243,8 +243,8 @@ def check_dhi(
     if target not in TARGETS:
         raise WorkflowError(f"Unknown DHI policy target '{target}'")
     repository = required(environment, "GITHUB_REPOSITORY")
-    # Without a prepared snapshot there are no exceptions. A snapshot that is
-    # given must be valid: a missing or corrupted one is a wiring error.
+    # The workflow does not load DHI exceptions, so DHI_POLICY is not required
+    # anymore. A snapshot that is given must still be valid.
     if policy_path is None and environment.get("DHI_POLICY"):
         policy_path = Path(environment["DHI_POLICY"])
     exceptions = _load_exceptions(policy_path) if policy_path else []

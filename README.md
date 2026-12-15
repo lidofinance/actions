@@ -210,15 +210,9 @@ the build definition differently from the checked `FROM` lines. Harden this
 boundary separately; do not treat the advisory DHI check as proof of the base
 image. See [BuildKit frontend detection](https://github.com/moby/buildkit/blob/v0.34.2/frontend/dockerfile/parser/directives.go#L117-L126).
 
-DHI exceptions are paused: the workflow does not load them, so every non-DHI
-reference is reported. The rest of this section describes the mechanism once
-it is restored.
-
-Reviewed exceptions are downloaded from `lidofinance/vex-db`, branch `main`,
-file `policy/dhi-exceptions.json`. This source is fixed in the helper's
-`harbor_helper/dhi_policy.py`; the caller cannot select another repository or
-branch. The helper resolves `main` once per publish job to a commit SHA and
-downloads the file at that exact commit, not from a moving branch URL.
+DHI exceptions are not required: the workflow does not load them, so every
+non-DHI reference is reported. The helper still supports them; the rest of
+this section describes that mechanism.
 
 If the repository or file does not exist, access is denied, the network fails,
 or the response/policy is malformed, the helper emits a warning and uses an
@@ -244,10 +238,7 @@ wildcards), allowed targets, reason, and expiry date (inclusive). For example:
 }
 ```
 
-Replace `<full-digest>` with the actual 64-character digest. Exceptions match
-the resolved reference exactly as written in the Dockerfile; prefer digest-pinned
-references. `scratch` is allowed without an exception. Expired exceptions are not accepted by the check. Approved exceptions
-are logged, and policy counts appear in the job summary. The effective policy
+`scratch` does not raise a warning. The effective policy
 and a `source.json` record (repository, branch, resolved SHA, download/fallback
 status) are uploaded as an artifact for 30 days before DHI validation. The SHA
 and status also appear in the job summary. Each publish job gets its own uniquely
