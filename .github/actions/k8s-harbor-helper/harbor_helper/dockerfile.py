@@ -156,7 +156,7 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
             continue
 
         # Only leading Dockerfile flags are relevant; shell commands and JSON
-        # bodies are not interpreted. Docker requires --flag=value syntax here.
+        # bodies are not interpreted. --from and --mount need --flag=value.
         lexer = shlex.shlex(value, posix=True)
         lexer.whitespace_split = True
         lexer.commenters = ""
@@ -165,11 +165,13 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
                 if not flag.startswith("--"):
                     break
                 key, separator, argument = flag.partition("=")
-                if not separator:
-                    raise WorkflowError(
-                        f"Dockerfile line {line}: unsupported Dockerfile flag {flag}"
-                    )
                 key = key.lower()
+                if not separator:
+                    if key in {"--from", "--mount"}:
+                        raise WorkflowError(
+                            f"Dockerfile line {line}: unsupported Dockerfile flag {flag}"
+                        )
+                    continue  # a flag without a value, such as COPY --link
                 if key == "--from" and instruction in {"COPY", "ADD"}:
                     add(argument, line, instruction, allow_index=True)
                 if key == "--mount" and instruction == "RUN":

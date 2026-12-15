@@ -42,6 +42,13 @@ class DockerfileReferencesTests(unittest.TestCase):
             "RUN --network=default\t--mount='type=bind,from=alpine:3,target=/tmp' echo test\n"
         ), ["dhi.io/nginx:1", "busybox:1", "alpine:3"])
 
+    def test_flags_without_a_value_do_not_hide_later_flags(self) -> None:
+        self.assertEqual(self.images(
+            'FROM dhi.io/nginx:1 AS base\n'
+            'COPY --link --from=busybox:1 /bin/true /bin/true\n'
+            'COPY --link --from=base /a /b\n'
+        ), ["dhi.io/nginx:1", "busybox:1"])
+
     def test_mount_csv_and_case_cannot_hide_external_images(self) -> None:
         for mount in (
             'type=bind,FROM=alpine:3,target=/test',
