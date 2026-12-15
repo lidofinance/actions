@@ -3,8 +3,9 @@
 Run inside a repository checkout: dhi_check.py COMMENT_FILE. Prints a warning
 annotation for each image and, when there are any, writes the PR comment to
 COMMENT_FILE and to the job summary. An image that only a build argument can
-name is listed apart, as not checked. The repository is untrusted: its files are
-only read, and their text reaches the output only after the checks below.
+name, or whose text cannot be read, is listed apart, as not checked. The
+repository is untrusted: its files are only read, and their text reaches the
+output only after the checks below.
 """
 import os
 import re
@@ -63,6 +64,7 @@ def base_images(lines):
     """Yields (line number, image) for every FROM that names an image.
 
     Left out: scratch and earlier build stages. A variable without a default stays as written.
+    The image is None when its text cannot be read.
     """
     args, stages, in_stage = {}, {'scratch'}, False
 
@@ -78,8 +80,8 @@ def base_images(lines):
         elif stage:
             in_stage = True
             image = expand(stage[1])
-            if IMAGE.fullmatch(LEFT_VARIABLE.sub('x', image)) and image.lower() not in stages:
-                yield number, image
+            if image.lower() not in stages:
+                yield number, image if IMAGE.fullmatch(LEFT_VARIABLE.sub('x', image)) else None
             if stage[2]:
                 stages.add(stage[2].lower())
 
@@ -112,14 +114,18 @@ def main(comment_file):
             skipped = True
             continue
         for number, image in images:
-            dhi = is_dhi(image)
-            if dhi:
+            if image is None:
+                level, title, found = 'warning', 'Base image not checked', unchecked
+            elif (dhi := is_dhi(image)) is None:
+                level, title, found = 'notice', 'Base image set at build time', unchecked
+            elif dhi:
                 continue
-            level, title, found = ('notice', 'Base image set at build time', unchecked) if dhi is None \
-                else ('warning', 'Not a DHI image', rows)
-            print(f'::{level} file={name},line={number},title={title}::{image}')
+            else:
+                level, title, found = 'warning', 'Not a DHI image', rows
+            print(f'::{level} file={name},line={number},title={title}::{image or "The image text cannot be read"}')
             url = f"{blob}/{quote(path, errors='surrogateescape')}#L{number}"
-            found.append(f'> | [`{name}:{number}`]({url}) | `{image}` |')
+            cell = f'`{image}`' if image else 'cannot be read'
+            found.append(f'> | [`{name}:{number}`]({url}) | {cell} |')
     if not rows and not unchecked:
         if skipped:  # no comment file makes the workflow delete the comment
             sys.exit('Some Dockerfiles were not read')
@@ -137,9 +143,10 @@ def main(comment_file):
     if unchecked:
         comment += [
             '> [!NOTE]',
-            '> ### 🐳 Base images set at build time',
+            '> ### 🐳 Base images that were not checked',
             *table(unchecked),
-            '> They were not checked. A default in `ARG` lets this check read the image.',
+            '> They are set at build time or their text cannot be read.'
+            ' A default in `ARG` lets this check read an image set at build time.',
             '',
         ]
     for target in comment_file, os.environ['GITHUB_STEP_SUMMARY']:

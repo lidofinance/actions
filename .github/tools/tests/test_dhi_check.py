@@ -7,7 +7,9 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'actions/k8s-harbor-helper'))
 import dhi_check  # noqa: E402
+from harbor_helper.dockerfile import DHI_PREFIXES  # noqa: E402
 
 
 def images(text):
@@ -35,7 +37,7 @@ class BaseImageTests(unittest.TestCase):
         self.assertEqual(images(text), [(1, 'alpine:3'), (7, 'node:1')])
 
     def test_text_joined_from_args_cannot_leave_the_code_span(self):
-        self.assertEqual(images('ARG A=${\nARG B=X:-`|[x](y)<b>}\nFROM node$A$B\nFROM ${X:-}\n'), [])
+        self.assertEqual(images('ARG A=${\nARG B=X:-`|[x](y)<b>}\nFROM node$A$B\nFROM ${X:-}\n'), [(3, None), (4, None)])
 
     def test_variable_without_a_default_stays_as_written(self):
         text = 'ARG V\nFROM node:${V}-alpine\nARG LATE=x\nFROM $LATE\n'
@@ -58,20 +60,24 @@ class BaseImageTests(unittest.TestCase):
     def test_continued_lines_and_comments_are_not_instructions(self):
         self.assertEqual(images('FROM a\nRUN psql -c "select 1 \\\nFROM users"\n# FROM b\n'), [(1, 'a')])
 
-    def test_text_that_is_not_an_image_name_is_skipped(self):
-        self.assertEqual(images('FROM a`b\nFROM a|b\nFROM [x](y)\nFROM {{ item.image }}\nFROM a${b\n'), [])
+    def test_text_that_is_not_an_image_name_is_not_shown(self):
+        text = 'FROM a`b\nFROM a|b\nFROM [x](y)\nFROM {{ item.image }}\nFROM a${b\n'
+        self.assertEqual(images(text), [(n, None) for n in range(1, 6)])
 
-    def test_long_text_is_skipped_quickly(self):
+    def test_long_text_is_not_shown_and_read_quickly(self):
         for text in '$aa' * 200 + '!', '${a:-' * 100000:
-            self.assertEqual(images(f'ARG A={text}\nFROM {text}\nFROM $A\n'), [])
+            self.assertEqual(images(f'ARG A={text}\nFROM {text}\nFROM $A\n'), [(2, None), (3, None)])
         grows = ''.join(f'ARG A{n}={"$A%d" % (n - 1) * 100}\n' for n in range(1, 30))
-        self.assertEqual(images(f'ARG A0={"x" * 400}\n{grows}FROM $A29\n'), [])
+        self.assertEqual(images(f'ARG A0={"x" * 400}\n{grows}FROM $A29\n'), [(31, None)])
 
     def test_dhi_images(self):
         for image in 'dhi.io/node:24', 'lidofinance/dhi-python:3', 'docker.io/lidofinance/dhi-node:24@sha256:ab':
             self.assertIs(dhi_check.is_dhi(image), True, image)
         for image in 'node:24', 'evil.io/dhi.io/node', 'docker.io/dhi.io/node', 'lidofinance/node':
             self.assertIs(dhi_check.is_dhi(image), False, image)
+
+    def test_dhi_prefixes_match_the_release_check(self):
+        self.assertEqual(dhi_check.DHI, DHI_PREFIXES)
 
     def test_image_with_a_build_time_variable(self):
         for image, dhi in (('dhi.io/node:${V}', True), ('node:${V}', False), ('ghcr.io/$NAME', False),
@@ -123,6 +129,13 @@ class MainTests(unittest.TestCase):
         warning, note = comment.split('> [!NOTE]')
         self.assertIn('| `node:$V` |', warning)
         self.assertIn('[`Dockerfile:3`](https://github.com/o/r/blob/abc/Dockerfile#L3) | `$BASE` |', note)
+
+    def test_image_that_cannot_be_read_gets_a_warning(self):
+        comment, output = self.run_main({'Dockerfile': 'FROM {{ item.image }}\n'})
+        self.assertEqual(output, ['::warning file=Dockerfile,line=1,title=Base image not checked::'
+                                  'The image text cannot be read'])
+        self.assertIn('[`Dockerfile:1`](https://github.com/o/r/blob/abc/Dockerfile#L1) | cannot be read |', comment)
+        self.assertNotIn('item.image', comment)
 
     def test_only_images_set_at_build_time_still_get_a_comment(self):
         comment, _ = self.run_main({'Dockerfile': 'ARG BASE\nFROM $BASE\n'})
