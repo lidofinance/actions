@@ -220,7 +220,7 @@ jobs:
       #     if-no-files-found: warn
       #     retention-days: 30
 
-      - name: Check DHI base images and approved exceptions
+      - name: Check DHI base images
         continue-on-error: true
         uses: lidofinance/actions/.github/actions/k8s-harbor-helper@1dfa4bb9fff75ed306fc2aae824e4f5ada0f3239
         with:

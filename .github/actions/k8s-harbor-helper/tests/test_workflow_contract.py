@@ -348,7 +348,7 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_only_advisory_security_steps_can_continue_on_error(self) -> None:
         advisory = {
-            "Check DHI base images and approved exceptions",
+            "Check DHI base images",
             "Login to DHI registry",
             "Login to Docker Hub for Lido DHI",
             "Create Lido VEX repository token",
