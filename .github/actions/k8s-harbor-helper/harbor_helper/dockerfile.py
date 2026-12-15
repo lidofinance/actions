@@ -23,9 +23,10 @@ IMAGE = re.compile(
     r"[a-z0-9]+(?:[._:-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?(?:@sha256:[0-9a-f]{64})?"
 )
+# docker/dockerfile:1, or 1.2 and newer: older frontends continue a line after two
+# backslashes. No digest: it can name any image of that repository, whatever the tag.
 FRONTEND = re.compile(
-    r"(?:docker\.io/)?docker/dockerfile:1(?:\.[0-9]+){0,2}"
-    r"(?:@sha256:[0-9a-f]{64})?"
+    r"(?:docker\.io/)?docker/dockerfile:1(?:\.(?:[2-9]|[1-9][0-9]+)(?:\.[0-9]+)?)?"
 )
 # The text is cut into lines, words and flags by the rules of BuildKit's own
 # parser, so that this check reads what the build reads.
@@ -109,7 +110,9 @@ def _check_directive(line: str) -> None:
         if key == "escape" and value != "\\":
             raise WorkflowError("DHI check supports only the default Dockerfile escape")
         if key == "syntax" and FRONTEND.fullmatch(value.split(" ")[0]) is None:
-            raise WorkflowError("DHI check requires the standard Dockerfile frontend")
+            raise WorkflowError(
+                "DHI check requires the standard Dockerfile frontend, 1.2 or newer, without a digest"
+            )
 
 
 def _flags(value: str) -> tuple[list[str], str]:
@@ -251,6 +254,12 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
         references.append(ImageReference(image, line, instruction))
 
     for line, instruction, value in _instructions(text):
+        if instruction == "ONBUILD":
+            # A later stage built FROM this one runs the trigger in this build.
+            trigger = WORD_BREAK.split(value.strip(GO_SPACE), 1)
+            if len(trigger) != 2 or trigger[0].upper() not in {"COPY", "ADD", "RUN"}:
+                continue
+            instruction, value = trigger[0].upper(), trigger[1]
         if instruction not in {"ARG", "FROM", "COPY", "ADD", "RUN"}:
             continue
         flags, value = _flags(value)

@@ -199,7 +199,8 @@ Allowing images without a DHI base is a temporary rollout exception, not a
 permanent relaxation of the base-image policy.
 This conservative static check currently rejects heredocs, non-default escape
 characters, custom `# syntax=` frontends, advanced variable substitutions, and
-variable image sources outside `FROM`. Use the standard Dockerfile frontend.
+variable image sources outside `FROM`. Use the standard Dockerfile frontend:
+`docker/dockerfile:1`, or `1.2` and newer, without a digest.
 This is not a provenance guarantee: it does not verify image signatures, detect
 arbitrary downloads in `RUN`, or certify other registry mirrors as DHI images.
 

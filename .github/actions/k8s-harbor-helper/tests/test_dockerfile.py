@@ -102,6 +102,11 @@ class DockerfileReferencesTests(unittest.TestCase):
                 self.assertEqual(
                     self.images('FROM dhi.io/nginx:1\n' + text), ["dhi.io/nginx:1", "busybox:1"]
                 )
+        # A stage built FROM another stage runs its ONBUILD triggers.
+        self.assertEqual(self.images(
+            'FROM dhi.io/nginx:1 AS base\nONBUILD COPY --from=busybox:1 /a /b\n'
+            'ONBUILD\tRUN --mount=from=alpine:3,target=/m true\nFROM base\n'
+        ), ["dhi.io/nginx:1", "busybox:1", "alpine:3"])
         # One ARG may declare several variables.
         self.assertEqual(self.images(
             'ARG BASE=dhi.io/nginx:1\nARG X=1 BASE=busybox:1\nFROM $BASE\n'
@@ -114,7 +119,8 @@ class DockerfileReferencesTests(unittest.TestCase):
     def test_standard_frontend_is_accepted_in_every_directive_form(self) -> None:
         for directive in (
             '# syntax=docker/dockerfile:1', '// syntax=docker/dockerfile:1.7',
-            '# syntax=docker/dockerfile:1 \t',
+            '# syntax=docker/dockerfile:1 \t', '# syntax=docker/dockerfile:1.2',
+            '# syntax=docker.io/docker/dockerfile:1.29.0',
         ):
             with self.subTest(directive=directive):
                 self.assertEqual(self.images(f'{directive}\nFROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"])
@@ -131,6 +137,11 @@ class DockerfileReferencesTests(unittest.TestCase):
             '# syntax=attacker/frontend:1 docker/dockerfile:1\nFROM dhi.io/nginx:1\n',
             '# syntax=docker/dockerfile:1\rx\nFROM dhi.io/nginx:1\n',
             '# syntax=dockerzio/docker/dockerfile:1\nFROM dhi.io/nginx:1\n',
+            # Frontends before 1.2 read these two lines as COPY --chown=1 --from=busybox:1.
+            '# syntax=docker/dockerfile:1.1\nFROM dhi.io/nginx:1\nCOPY --chown=\\\\\n1 --from=busybox:1 /a /b\n',
+            '# syntax=docker/dockerfile:1.0.2\nFROM dhi.io/nginx:1\n',
+            '# syntax=docker/dockerfile:1@sha256:' + 'a' * 64 + '\nFROM dhi.io/nginx:1\n',
+            '# syntax=docker/dockerfile:1.29.0@sha256:' + 'a' * 64 + '\nFROM dhi.io/nginx:1\n',
             '// syntax=attacker/frontend:1\nFROM dhi.io/nginx:1\n',
             '#!/bin/sh\n//SYNTAX = attacker/frontend:1\nFROM dhi.io/nginx:1\n',
             '{"syntax": "attacker/frontend:1"}\n',
