@@ -356,7 +356,7 @@ dev remains report-only; staging/prod/critical fail closed. The key is optional
 in the workflow-call schema only to preserve that dev behavior, not to allow
 anonymous fallback for the private source.
 
-The DHI exception policy is paused. It is independent of the VEX repository and the App credentials.
+The DHI exception policy is not required. It is independent of the VEX repository and the App credentials.
 
 ##### Rollout hold: Lido repository not ready
 

@@ -307,7 +307,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIsNotNone(check)
         self.assertIn("DOCKERFILE: ${{ steps.context.outputs.dockerfile }}", check.group())
         self.assertIn("TARGET: ${{ inputs.target }}", check.group())
-        self.assertNotIn("\n          DHI_POLICY:", check.group())  # exceptions are paused
+        self.assertNotIn("\n          DHI_POLICY:", check.group())  # exceptions are not required
         for argument, output in (
             ("BUILD_VERSION", "image_tag"), ("BUILD_BRANCH", "source_branch"),
             ("BUILD_COMMIT", "source_sha"),
@@ -317,7 +317,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("continue-on-error: true", check.group())
         self.assertNotIn("if:", check.group())
 
-    @unittest.skip("DHI exceptions are paused")
+    @unittest.skip("DHI exceptions are not required")
     def test_policy_snapshot_is_archived_before_validation_even_when_check_blocks(self) -> None:
         self.assertLess(
             self.workflow.index("command: prepare-dhi-policy"),
@@ -357,7 +357,7 @@ class WorkflowContractTests(unittest.TestCase):
             "Upload Trivy vulnerability report",
         }
         actual = set()
-        active = re.sub(r"(?m)^ *#.*\n", "", self.workflow)  # without the paused steps
+        active = re.sub(r"(?m)^ *#.*\n", "", self.workflow)  # without the commented-out steps
         for block in re.split(r"(?m)^      - name: ", active)[1:]:
             if "continue-on-error:" in block:
                 name = block.splitlines()[0]
