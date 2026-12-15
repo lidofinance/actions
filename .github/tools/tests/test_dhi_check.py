@@ -59,6 +59,21 @@ class BaseImageTests(unittest.TestCase):
             (1, 'node:24'), (3, 'ghcr.io/astral-sh/uv:0.8'), (5, 'dhi.io/busybox'), (8, '$IMG'), (9, None),
         ])
 
+    def test_quoted_mount_is_read(self):
+        text = (
+            "FROM node:24\n"
+            "RUN --mount='from=alpine:3,target=/x' true\n"
+            'RUN --mount=type=bind,"from=busybox:1",target=/m true\n'
+        )
+        self.assertEqual(images(text), [(1, 'node:24'), (2, 'alpine:3'), (3, 'busybox:1')])
+
+    def test_stage_named_with_a_variable_is_not_an_image(self):
+        text = (
+            'ARG TARGETARCH\nFROM dhi.io/go:1 AS build-amd64\nFROM build-${TARGETARCH}\n'
+            'FROM ${TARGETARCH}-amd64\nFROM other-${TARGETARCH}\nFROM $TARGETARCH\n'
+        )
+        self.assertEqual(images(text), [(2, 'dhi.io/go:1'), (5, 'other-${TARGETARCH}'), (6, '$TARGETARCH')])
+
     def test_heredoc_body_is_not_read(self):
         text = 'FROM a\nRUN <<EOF\nFROM b\nEOF\nCOPY <<-"X" <<Y /tmp/ \\\n  /x\nFROM c\n\tX\nFROM d\nY\nRUN echo $((1<<2)) << z\nFROM e\n'
         self.assertEqual(images(text), [(1, 'a'), (12, 'e')])
@@ -89,6 +104,19 @@ class BaseImageTests(unittest.TestCase):
             self.assertEqual(images(f'ARG A={text}\nFROM {text}\nFROM $A\n'), [(2, None), (3, None)])
         grows = ''.join(f'ARG A{n}={"$A%d" % (n - 1) * 100}\n' for n in range(1, 30))
         self.assertEqual(images(f'ARG A0={"x" * 400}\n{grows}FROM $A29\n'), [(31, None)])
+
+    def test_long_copy_and_mount_sources_are_not_shown(self):
+        long = 'a' * (dhi_check.MAX_IMAGE + 1)
+        text = f'FROM node:24\nCOPY --from={long} /a /b\nRUN --mount=from={long},target=/m true\n'
+        self.assertEqual(images(text), [(1, 'node:24'), (2, None), (3, None)])
+
+    def test_table_stays_within_the_comment_size(self):
+        rows = ['> | ' + 'a' * 2000 + ' | `x` |'] * dhi_check.MAX_ROWS
+        lines = dhi_check.table(rows)
+        self.assertLessEqual(sum(map(len, lines)), dhi_check.MAX_TABLE + 200)
+        self.assertIn(f'…and {len(rows) - 12} more.', lines[-2])
+        self.assertIn('…and 1 more.', dhi_check.table(['> | a | `x` |'] * (dhi_check.MAX_ROWS + 1))[-2])
+        self.assertEqual(len(dhi_check.table(['> | a | `x` |'] * 3)), 7)
 
     def test_dhi_images(self):
         for image in 'dhi.io/node:24', 'lidofinance/dhi-python:3', 'docker.io/lidofinance/dhi-node:24@sha256:ab':

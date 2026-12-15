@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 MARKER = '<!-- dhi-check -->'  # the workflow finds its own comment by this line
 MAX_ROWS = 50
+MAX_TABLE = 25000  # characters: two tables stay under the size GitHub allows for a comment
 MAX_IMAGE = 500  # longer text is not an image name, and expanding it is slow or huge
 
 DOCKERFILE = re.compile(r'(^|/)((Dockerfile|Containerfile)([.-][^/]*)?|dockerfile|[^/]*\.[Dd]ockerfile)$')
@@ -22,16 +23,16 @@ DHI = ('dhi.io/', 'lidofinance/dhi-', 'docker.io/lidofinance/dhi-')  # dhi.io an
 FROM = re.compile(r'\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?', re.I)
 ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
-# The leading flags of COPY, ADD and RUN, and the images they read, as the release check reads them.
+# The leading flags of COPY, ADD and RUN, and the images they read.
 FLAGS = re.compile(r'\s*(COPY|ADD|RUN)((?:\s+--\S+)+)', re.I)
 COPY_FROM = re.compile(r'(?<!\S)--from=(\S+)', re.I)
-MOUNT_FROM = re.compile(r'(?<!\S)--mount=(?:\S*,)?from=([^\s,]+)', re.I)
+MOUNT_FROM = re.compile(r'''(?<!\S)--mount=["']?(?:\S*,)?["']?from=([^\s,]+)''', re.I)
 TAKES_HEREDOC = re.compile(r'\s*(?:ONBUILD\s+)?(?:RUN|COPY|ADD)\s', re.I)
 # One pass over an instruction: an escape, a quoted text, a heredoc with its name, or any character.
 HEREDOC = re.compile(r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?<!\S)\d*<<(-?)(?:"([^"<]*)"|'([^'<]*)'|([^\s"'<]+))|.''')
 # Nothing outside these sets can break out of a Markdown code span or a workflow command.
 IMAGE = re.compile(r'[\w.:/@-]+', re.A)
-LEFT_VARIABLE = re.compile(r'\$(\w+|\{\w+\})', re.A)  # the only other text an image may keep
+LEFT_VARIABLE = re.compile(r'\$(?:\w+|\{\w+\})', re.A)  # the only other text an image may keep
 NOT_IN_NAME = re.compile(r'[^\w./@ +-]', re.A)
 
 
@@ -81,6 +82,17 @@ def base_images(lines):
             text = VARIABLE.sub(lambda v: args.get(v[1] or v[2]) or v[3] or v[0], text)
         return text if len(text) <= MAX_IMAGE else '$'  # "$" alone is not an image
 
+    def readable(image):
+        return image if len(image) <= MAX_IMAGE and IMAGE.fullmatch(LEFT_VARIABLE.sub('x', image)) else None
+
+    def names_stage(image):
+        """True for a name such as build-${TARGETARCH} when a stage such as build-amd64 exists."""
+        parts = LEFT_VARIABLE.split(image.lower())
+        first, last = parts[0], parts[-1]
+        return len(parts) > 1 and bool(first or last) and any(
+            len(name) >= len(first) + len(last) and name.startswith(first) and name.endswith(last)
+            for name in stages)
+
     for number, line in instructions(lines):
         arg, stage = ARG.match(line), FROM.match(line)
         if arg and not in_stage:  # FROM sees only the ARGs before the first stage
@@ -88,15 +100,15 @@ def base_images(lines):
         elif stage:
             in_stage = True
             image = expand(stage[1])
-            if image.lower() not in stages:
-                yield number, image if IMAGE.fullmatch(LEFT_VARIABLE.sub('x', image)) else None
+            if image.lower() not in stages and not names_stage(image):
+                yield number, readable(image)
             if stage[2]:
                 stages.add(stage[2].lower())
         elif in_stage and (flags := FLAGS.match(line)):
             for image in (MOUNT_FROM if flags[1].upper() == 'RUN' else COPY_FROM).findall(flags[2]):
                 image = image.strip('"\'')
                 if image.lower() not in stages and not image.isdecimal():
-                    yield number, image if IMAGE.fullmatch(LEFT_VARIABLE.sub('x', image)) else None
+                    yield number, readable(image)
 
 
 def is_dhi(image):
@@ -110,8 +122,11 @@ def is_dhi(image):
 
 
 def table(rows):
-    more = [f'>\n> …and {len(rows) - MAX_ROWS} more.'] if len(rows) > MAX_ROWS else []
-    return ['>', '> | Dockerfile | Image |', '> |---|---|', *rows[:MAX_ROWS], *more, '>']
+    shown = rows[:MAX_ROWS]
+    while sum(map(len, shown)) > MAX_TABLE:
+        shown.pop()
+    more = [f'>\n> …and {len(rows) - len(shown)} more.'] if len(rows) > len(shown) else []
+    return ['>', '> | Dockerfile | Image |', '> |---|---|', *shown, *more, '>']
 
 
 def main(comment_file):
