@@ -49,6 +49,10 @@ class BaseImageTests(unittest.TestCase):
         text = "FROM a\nRUN <<END-1.x 2<<'E F'\nFROM b\nEND-1.x\nFROM c\nE F\nFROM d\n"
         self.assertEqual(images(text), [(1, 'a'), (7, 'd')])
 
+    def test_heredoc_ends_only_on_its_exact_name(self):
+        text = 'FROM a\nCOPY <<EOF /doc\n  EOF\nEOF \n\tEOF\nFROM b\nEOF\nRUN <<-X\n  X\n\t\tX\r\nFROM c\n'
+        self.assertEqual(images(text), [(1, 'a'), (11, 'c')])
+
     def test_text_that_only_looks_like_a_heredoc(self):
         text = 'FROM a\nLABEL x="1 <<EOF"\nENV y=1 <<EOF\nRUN echo "1 <<EOF" \'2 <<X\' "\\" <<Y"\nFROM b\n'
         self.assertEqual(images(text), [(1, 'a'), (5, 'b')])
@@ -158,6 +162,10 @@ class MainTests(unittest.TestCase):
         self.assertIn('::notice::Skipped a.Dockerfile: PermissionError', output)
         self.assertIn('`y:1`', comment)
         self.assertNotIn('`x:1`', comment)
+
+    def test_byte_order_mark_does_not_hide_the_first_line(self):
+        _, output = self.run_main({'Dockerfile': '﻿FROM alpine:3.20\n'})
+        self.assertEqual(output, ['::warning file=Dockerfile,line=1,title=Not a DHI image::alpine:3.20'])
 
     def test_no_findings_after_a_skipped_file_is_an_error(self):
         with mock.patch('builtins.open', side_effect=PermissionError), self.assertRaises(SystemExit) as exit:

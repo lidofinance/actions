@@ -24,7 +24,7 @@ ARG = re.compile(r'\s*ARG\s+(\w+)=(\S+)', re.I)
 VARIABLE = re.compile(r'\$(?:(\w+)|\{(\w+)(?::?-([^}]*))?\})')
 TAKES_HEREDOC = re.compile(r'\s*(?:ONBUILD\s+)?(?:RUN|COPY|ADD)\s', re.I)
 # One pass over an instruction: an escape, a quoted text, a heredoc with its name, or any character.
-HEREDOC = re.compile(r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?<!\S)\d*<<-?(?:"([^"<]*)"|'([^'<]*)'|([^\s"'<]+))|.''')
+HEREDOC = re.compile(r'''\\.|"(?:\\.|[^"\\])*"|'[^']*'|(?<!\S)\d*<<(-?)(?:"([^"<]*)"|'([^'<]*)'|([^\s"'<]+))|.''')
 # Nothing outside these sets can break out of a Markdown code span or a workflow command.
 IMAGE = re.compile(r'[\w.:/@-]+', re.A)
 LEFT_VARIABLE = re.compile(r'\$(\w+|\{\w+\})', re.A)  # the only other text an image may keep
@@ -44,7 +44,9 @@ def instructions(lines):
     parts, heredocs = [], []
     for number, line in enumerate(lines, 1):
         if heredocs:  # a heredoc body is not Dockerfile text
-            if line.strip() == heredocs[0]:
+            name, strip_tabs = heredocs[0]
+            end = line.rstrip('\r\n')
+            if (end.lstrip('\t') if strip_tabs else end) == name:  # as BuildKit ends a heredoc
                 del heredocs[0]
             continue
         text = line.rstrip()
@@ -56,7 +58,8 @@ def instructions(lines):
         if not text.endswith('\\'):
             text, parts = ''.join(parts), []
             if TAKES_HEREDOC.match(text):
-                heredocs = [found[found.lastindex] for found in HEREDOC.finditer(text) if found.lastindex]
+                heredocs = [(found[found.lastindex], found[1] == '-')
+                             for found in HEREDOC.finditer(text) if found.lastindex]
             yield first, text
 
 
@@ -107,7 +110,7 @@ def main(comment_file):
     for path in dockerfiles():
         name = NOT_IN_NAME.sub('?', path)
         try:
-            with open(path, encoding='utf-8', errors='replace') as file:
+            with open(path, encoding='utf-8-sig', errors='replace') as file:  # as BuildKit, without a BOM
                 images = list(base_images(file))
         except OSError as error:  # one unreadable file must not hide the others
             print(f'::notice::Skipped {name}: {type(error).__name__}')
