@@ -67,6 +67,7 @@ jobs:
           ids=$(gh api --paginate "$COMMENTS?per_page=100" --jq \
             '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- dhi-check -->"))) | .id')
           id=$(head -n 1 <<<"$ids")
+          # Findings: update the comment or create it. No findings: delete the old comment.
           if [ -f "$RUNNER_TEMP/dhi-comment.md" ]; then
             if [ -n "$id" ]; then
               gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/dhi-comment.md" --silent
