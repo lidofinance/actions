@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import re
-import shlex
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -18,15 +17,15 @@ from harbor_helper.common import WorkflowError, escape_workflow_command, require
 from harbor_helper.config import TARGETS
 
 
-VARIABLE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([A-Za-z_][A-Za-z0-9_]*)\})")
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 IMAGE = re.compile(
     r"[a-z0-9]+(?:[._:-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?(?:@sha256:[0-9a-f]{64})?"
 )
-# docker/dockerfile:1, or 1.2 and newer: older frontends continue a line after two
-# backslashes. No digest: it can name any image of that repository, whatever the tag.
+# docker/dockerfile:1, or 1.9 and newer: older frontends read some text in another way.
+# No digest: it can name any image of that repository, whatever the tag.
 FRONTEND = re.compile(
-    r"(?:docker\.io/)?docker/dockerfile:1(?:\.(?:[2-9]|[1-9][0-9]+)(?:\.[0-9]+)?)?"
+    r"(?:docker\.io/)?docker/dockerfile:1(?:\.(?:9|[1-9][0-9]+)(?:\.[0-9]+)?)?"
 )
 # The text is cut into lines, words and flags by the rules of BuildKit's own
 # parser, so that this check reads what the build reads.
@@ -40,7 +39,7 @@ FLAG_SPACE = "\t\n\v\f\r \x85\xa0"
 WORD_BREAK = re.compile(r"[\t\v\f\r ]+")
 # A line continues when it ends with one backslash, not with two.
 CONTINUATION = re.compile(r"(?<!\\)\\[ \t]*$")
-DIRECTIVE = re.compile(r"(?:#|//)\s*(escape|syntax)\s*=\s*(.*)", re.I | re.S)
+DIRECTIVE = re.compile(r"(?:#|//)\s*(escape|syntax)\s*=\s*(.*)", re.I)
 # dhi.io and its Lido mirror on Docker Hub.
 DHI_PREFIXES = ("dhi.io/", "lidofinance/dhi-", "docker.io/lidofinance/dhi-")
 
@@ -52,17 +51,40 @@ class ImageReference:
     instruction: str
 
 
-def _expand(value: str, variables: Mapping[str, str], line: int) -> str:
-    def replace(match: re.Match[str]) -> str:
-        name = match.group(1) or match.group(2)
-        if name not in variables:
-            raise WorkflowError(f"Dockerfile line {line}: unresolved image ARG {name}")
-        return variables[name]
-
-    expanded = VARIABLE.sub(replace, value)
-    if "$" in expanded:
-        raise WorkflowError(f"Dockerfile line {line}: unsupported image ARG expression")
-    return expanded
+def _word(text: str, variables: Mapping[str, str], line: int) -> str:
+    """Removes quotes and escapes and expands $NAME and ${NAME} in one pass: BuildKit's shell lexer."""
+    result, quote, position = "", "", 0
+    while position < len(text):
+        char = text[position]
+        position += 1
+        if quote == "'":  # nothing is special inside single quotes
+            quote = "" if char == "'" else quote
+            result += "" if char == "'" else char
+        elif char == "$":
+            braced = text[position:position + 1] == "{"
+            name = NAME.match(text, position + braced)
+            if name is None or (braced and text[name.end():name.end() + 1] != "}"):
+                raise WorkflowError(f"Dockerfile line {line}: unsupported image ARG expression")
+            if name[0] not in variables:
+                raise WorkflowError(f"Dockerfile line {line}: unresolved image ARG {name[0]}")
+            result += variables[name[0]]
+            position = name.end() + braced
+        elif char == "\\":
+            # Outside quotes a backslash escapes any character, inside double quotes only these.
+            if not quote or text[position:position + 1] in ('"', "$", "\\"):
+                result += text[position:position + 1]
+                position += 1
+            else:
+                result += char
+        elif char == quote:
+            quote = ""
+        elif char in "'\"" and not quote:
+            quote = char
+        else:
+            result += char
+    if quote:
+        raise WorkflowError(f"Dockerfile line {line}: unterminated quote")
+    return result
 
 
 def _instructions(text: str) -> list[tuple[int, str, str]]:
@@ -106,12 +128,12 @@ def _check_directive(line: str) -> None:
     # BuildKit also reads "// syntax=", and takes the value up to the first space.
     directive = DIRECTIVE.fullmatch(line.strip())
     if directive:
-        key, value = directive[1].lower(), directive[2].rstrip(" \t\n\f\r")
+        key, value = directive[1].lower(), directive[2]
         if key == "escape" and value != "\\":
             raise WorkflowError("DHI check supports only the default Dockerfile escape")
         if key == "syntax" and FRONTEND.fullmatch(value.split(" ")[0]) is None:
             raise WorkflowError(
-                "DHI check requires the standard Dockerfile frontend, 1.2 or newer, without a digest"
+                "DHI check requires the standard Dockerfile frontend, 1.9 or newer, without a digest"
             )
 
 
@@ -144,15 +166,16 @@ def _flags(value: str) -> tuple[list[str], str]:
             elif position < len(data):
                 word += chr(data[position])
                 position += 1
-        elif char == quote:  # from here on: inside quotes
-            phase = "word"
-        elif char != "\\":
-            word += char
-        elif position < len(data):
-            word += chr(data[position])
-            position += 1
-        else:
-            phase = "word"
+        else:  # inside quotes
+            if char == quote:
+                phase = "word"
+            elif char != "\\":
+                word += char
+            elif position < len(data):
+                word += chr(data[position])
+                position += 1
+            else:
+                phase = "word"
     if phase != "spaces" and word != "--" and (blank_ok or word):
         flags.append(word)
     return flags, ""
@@ -203,29 +226,33 @@ def _words(value: str) -> list[str]:
 
 def _mount_options(value: str, line: int) -> list[str]:
     """Splits a --mount value: the CSV rules of BuildKit's csvvalue.Fields."""
-    error = WorkflowError(f"Dockerfile line {line}: invalid Dockerfile flags")
-    options = []
+    invalid = f"Dockerfile line {line}: invalid Dockerfile flags"
+    options, position = [], 0
     while True:
-        if not value.startswith('"'):
-            option, comma, value = value.partition(",")
+        if value[position:position + 1] != '"':
+            end = value.find(",", position)
+            option = value[position:] if end < 0 else value[position:end]
             if '"' in option:
-                raise error
-        else:
-            option, value = "", value[1:]
+                raise WorkflowError(invalid)
+        else:  # a quoted option; two quotes inside it stand for one
+            parts, position = [], position + 1
             while True:
-                text, quote, value = value.partition('"')
-                if not quote:
-                    raise error
-                option += text
-                if not value.startswith('"'):
+                end = value.find('"', position)
+                if end < 0:
+                    raise WorkflowError(invalid)
+                parts.append(value[position:end])
+                position = end + 1
+                if value[position:position + 1] != '"':
                     break
-                option, value = option + '"', value[1:]
-            comma, value = value[:1], value[1:]
-            if comma not in ("", ","):
-                raise error
+                position += 1
+            option = '"'.join(parts)
+            end = position if position < len(value) else -1
+            if end >= 0 and value[end] != ",":
+                raise WorkflowError(invalid)
         options.append(option)
-        if not comma:
+        if end < 0:
             return options
+        position = end + 1
 
 
 def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageReference]:
@@ -236,9 +263,7 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
     stages = 0
 
     def add(image: str, line: int, instruction: str, *, allow_index: bool = False) -> None:
-        if instruction == "FROM":
-            image = _expand(image, variables, line)
-        elif "$" in image:
+        if instruction != "FROM" and "$" in image:
             # Stage-local ARG/ENV scope is intentionally not approximated.
             raise WorkflowError(
                 f"Dockerfile line {line}: variable image sources are supported only in FROM"
@@ -246,20 +271,44 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
         if image.lower() in aliases:
             return
         if allow_index and re.fullmatch(r"[0-9]+", image):
-            if int(image) >= stages:
+            if len(image) > 9 or int(image) >= stages:
                 raise WorkflowError(f"Dockerfile line {line}: invalid stage index {image}")
             return
         if IMAGE.fullmatch(image) is None:
             raise WorkflowError(f"Dockerfile line {line}: invalid image reference {image!r}")
         references.append(ImageReference(image, line, instruction))
 
+    def sources(line: int, instruction: str, flags: list[str], label: str = "") -> None:
+        # Only leading Dockerfile flags are relevant; shell commands and JSON
+        # bodies are not interpreted. --from and --mount need --flag=value.
+        for flag in flags:
+            key, separator, argument = flag.partition("=")
+            key = key.lower()
+            if not separator:
+                if key in {"--from", "--mount"}:
+                    raise WorkflowError(
+                        f"Dockerfile line {line}: unsupported Dockerfile flag {flag}"
+                    )
+                continue  # a flag without a value, such as COPY --link
+            if key == "--from" and instruction in {"COPY", "ADD"}:
+                add(argument, line, label + instruction, allow_index=True)
+            if key == "--mount" and instruction == "RUN":
+                for option in _mount_options(argument, line):
+                    name, _, source = option.partition("=")
+                    # BuildKit takes a number here as an image name, not as a stage.
+                    if name.strip().lower() == "from":
+                        add(source, line, label + instruction)
+
+    triggers = []
     for line, instruction, value in _instructions(text):
         if instruction == "ONBUILD":
-            # A later stage built FROM this one runs the trigger in this build.
-            trigger = WORD_BREAK.split(value.strip(GO_SPACE), 1)
-            if len(trigger) != 2 or trigger[0].upper() not in {"COPY", "ADD", "RUN"}:
-                continue
-            instruction, value = trigger[0].upper(), trigger[1]
+            # A later stage built FROM this one runs the trigger in this build. BuildKit
+            # parses the trigger text again, as a Dockerfile of its own.
+            triggers += [
+                (line, name, _flags(rest)[0])
+                for _, name, rest in _instructions(value) if name in {"COPY", "ADD", "RUN"}
+            ]
+            continue
         if instruction not in {"ARG", "FROM", "COPY", "ADD", "RUN"}:
             continue
         flags, value = _flags(value)
@@ -277,13 +326,12 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
                     variables[name] = build_args[name]
                 elif separator:
                     # Docker ARG defaults may be quoted, but are never executed.
-                    try:
-                        words = shlex.split(default)
-                    except ValueError as error:
-                        raise WorkflowError(
-                            f"Dockerfile line {line}: invalid ARG default"
-                        ) from error
-                    variables[name] = _expand(" ".join(words), variables, line)
+                    variables[name] = _word(default, variables, line)
+                elif name in variables:
+                    # Frontends before 1.14 clear the value here, newer ones keep it.
+                    raise WorkflowError(
+                        f"Dockerfile line {line}: global ARG {name} is declared again without a default"
+                    )
             continue
 
         if instruction == "FROM":
@@ -292,13 +340,7 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
                 not flag.startswith("--platform=") for flag in flags
             ):
                 raise WorkflowError(f"Dockerfile line {line}: unsupported FROM syntax")
-            try:
-                base = shlex.split(words[0])
-            except ValueError as error:
-                raise WorkflowError(f"Dockerfile line {line}: invalid FROM") from error
-            if len(base) != 1:
-                raise WorkflowError(f"Dockerfile line {line}: invalid FROM")
-            add(base[0], line, instruction)
+            add(_word(words[0], variables, line), line, instruction)
             if len(words) == 3:
                 if (
                     words[1].upper() != "AS"
@@ -309,25 +351,10 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
             stages += 1
             continue
 
-        # Only leading Dockerfile flags are relevant; shell commands and JSON
-        # bodies are not interpreted. --from and --mount need --flag=value.
-        for flag in flags:
-            key, separator, argument = flag.partition("=")
-            key = key.lower()
-            if not separator:
-                if key in {"--from", "--mount"}:
-                    raise WorkflowError(
-                        f"Dockerfile line {line}: unsupported Dockerfile flag {flag}"
-                    )
-                continue  # a flag without a value, such as COPY --link
-            if key == "--from" and instruction in {"COPY", "ADD"}:
-                add(argument, line, instruction, allow_index=True)
-            if key == "--mount" and instruction == "RUN":
-                for option in _mount_options(argument, line):
-                    name, _, source = option.partition("=")
-                    # BuildKit takes a number here as an image name, not as a stage.
-                    if name.strip().lower() == "from":
-                        add(source, line, instruction)
+        sources(line, instruction, flags)
+    # A trigger runs in a later stage, where every stage of the file can be named.
+    for line, instruction, flags in triggers:
+        sources(line, instruction, flags, "ONBUILD ")
     if stages == 0:
         raise WorkflowError("Dockerfile has no FROM instruction")
     return references

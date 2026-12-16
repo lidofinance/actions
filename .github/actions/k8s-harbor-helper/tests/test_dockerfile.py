@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from harbor_helper.common import WorkflowError
-from harbor_helper.dockerfile import check_dhi, image_references
+from harbor_helper.dockerfile import _flags, _mount_options, _words, check_dhi, image_references
 
 
 class DockerfileReferencesTests(unittest.TestCase):
@@ -118,12 +118,46 @@ class DockerfileReferencesTests(unittest.TestCase):
 
     def test_standard_frontend_is_accepted_in_every_directive_form(self) -> None:
         for directive in (
-            '# syntax=docker/dockerfile:1', '// syntax=docker/dockerfile:1.7',
-            '# syntax=docker/dockerfile:1 \t', '# syntax=docker/dockerfile:1.2',
+            '# syntax=docker/dockerfile:1', '// syntax=docker/dockerfile:1.9',
+            '# syntax=docker/dockerfile:1 \t', '# syntax=docker/dockerfile:1.14.1',
             '# syntax=docker.io/docker/dockerfile:1.29.0',
         ):
             with self.subTest(directive=directive):
                 self.assertEqual(self.images(f'{directive}\nFROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"])
+
+    def test_a_word_is_read_in_one_pass_as_buildkit_reads_it(self) -> None:
+        arguments = 'ARG e=busybox\nARG evil=dhi.io/nginx:1\n'
+        # A quote or an escape ends the variable name: this is $e, not $evil.
+        for word in ("$e''vil", '$e""vil', '$e\\vil', '${e}vil', '"$e"vil'):
+            with self.subTest(word=word):
+                self.assertEqual(self.images(arguments + f'FROM {word}\n'), ["busyboxvil"])
+        self.assertEqual(self.images(arguments + "ARG ref=$e''vil\nFROM $ref\n"), ["busyboxvil"])
+        self.assertEqual(self.images(arguments + 'FROM "$evil"\n'), ["dhi.io/nginx:1"])
+        self.assertEqual(self.images('FROM "dhi.io"/\'nginx\':\\1\n'), ["dhi.io/nginx:1"])
+
+    def test_onbuild_triggers_are_read_as_buildkit_reads_them(self) -> None:
+        # The trigger text is parsed again, so a byte order mark before it is dropped.
+        self.assertEqual(self.images(
+            'FROM dhi.io/nginx:1 AS base\nONBUILD ﻿COPY --from=busybox:1 /a /b\nFROM base\n'
+        ), ["dhi.io/nginx:1", "busybox:1"])
+        # It runs in a later stage, so it may name a stage declared after it.
+        references = image_references(
+            'FROM dhi.io/nginx:1 AS base\nONBUILD COPY --from=tools /t /t\nONBUILD COPY --from=1 /t /t\n'
+            'ONBUILD RUN --mount=from=alpine:3,target=/m true\nFROM dhi.io/node:22 AS tools\nFROM base\n', {}
+        )
+        self.assertEqual(
+            [(reference.line, reference.instruction, reference.image) for reference in references],
+            [(1, "FROM", "dhi.io/nginx:1"), (5, "FROM", "dhi.io/node:22"), (4, "ONBUILD RUN", "alpine:3")],
+        )
+
+    def test_ports_of_the_buildkit_splitters(self) -> None:
+        self.assertEqual(_flags('--a="1 2" --b\\=3 "--c=4" x --d'), (['--a=1 2', '--b=3'], '"--c=4" x --d'))
+        self.assertEqual(_flags('--a -- --b'), (['--a'], ' --b'))
+        self.assertEqual(_words('A=1 B="2 3" C=\\ 4 D'), ['A=1', 'B="2 3"', 'C=\\ 4', 'D'])
+        self.assertEqual(_mount_options('a=1,"b=2,3","c=""4""",', 1), ['a=1', 'b=2,3', 'c="4"', ''])
+        for value in ('a="1"', '"a=1', '"a=1"b'):
+            with self.subTest(value=value), self.assertRaises(WorkflowError):
+                _mount_options(value, 1)
 
     def test_unsupported_or_ambiguous_syntax_fails_closed(self) -> None:
         for text in (
@@ -140,6 +174,15 @@ class DockerfileReferencesTests(unittest.TestCase):
             # Frontends before 1.2 read these two lines as COPY --chown=1 --from=busybox:1.
             '# syntax=docker/dockerfile:1.1\nFROM dhi.io/nginx:1\nCOPY --chown=\\\\\n1 --from=busybox:1 /a /b\n',
             '# syntax=docker/dockerfile:1.0.2\nFROM dhi.io/nginx:1\n',
+            # Frontends 1.2 and 1.3 do not continue the RUN line; the newer ones do.
+            '# syntax=docker/dockerfile:1.2\nFROM dhi.io/nginx:1\nRUN echo \\\r\r\nCOPY --from=busybox:1 /a /b\n',
+            '# syntax=docker/dockerfile:1.8\nFROM dhi.io/nginx:1\n',
+            # Frontends before 1.14 clear the value at the second ARG, the newer ones keep it.
+            'ARG P=dhi.io/\nARG P\nFROM ${P}nginx:1\n',
+            # A quoted or escaped "$" stays in the text.
+            "ARG BASE=dhi.io/nginx:1\nFROM '$BASE'\n",
+            'ARG BASE=dhi.io/nginx:1\nFROM \\$BASE\n',
+            'FROM dhi.io/nginx:1\nCOPY --from=' + '9' * 5000 + ' /a /b\n',
             '# syntax=docker/dockerfile:1@sha256:' + 'a' * 64 + '\nFROM dhi.io/nginx:1\n',
             '# syntax=docker/dockerfile:1.29.0@sha256:' + 'a' * 64 + '\nFROM dhi.io/nginx:1\n',
             '// syntax=attacker/frontend:1\nFROM dhi.io/nginx:1\n',
