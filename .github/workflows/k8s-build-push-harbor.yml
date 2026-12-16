@@ -120,7 +120,7 @@ jobs:
     name: Socket dependency scan
     needs: validate
     # Scans the dependency manifests of the validated commit before the build.
-    # Report-only for now.
+    # Any verdict but "pass" stops the release.
     uses: ./.github/workflows/socketdev-release-scan.yml
     with:
       source_sha: ${{ needs.validate.outputs.source_sha }}

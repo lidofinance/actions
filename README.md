@@ -419,7 +419,8 @@ fatal.
 
 Before the image is built, the `socket` job scans the dependency manifests of
 the validated commit (`socketdev-release-scan.yml`) and shows the result in the
-job summary.
+job summary. A Block finding of the Socket policy, or a failed scan, stops the
+release.
 
 The scan becomes the head scan of the repository in Socket only when the commit
 is released from `main` or `master`, whichever exists; without them from
