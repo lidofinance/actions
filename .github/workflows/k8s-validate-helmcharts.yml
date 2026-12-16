@@ -1,11 +1,14 @@
 name: Validate Helm charts
 
-# Reusable workflow. Renders every chart in the CALLER repo with `helm template`,
-# so chart/template errors fail the caller's PR.
-#
+# Validate all caller charts, then check the releases registered with Argo CD.
 
 on:
   workflow_call:
+    inputs:
+      blackbox_mode:
+        description: Report uncovered public hosts (warning) or fail validation (enforce)
+        type: string
+        default: warning
 
 jobs:
   validate:
@@ -55,3 +58,8 @@ jobs:
             done
             echo "::endgroup::"
           done
+
+      - name: Check Blackbox coverage
+        uses: lidofinance/actions/.github/actions/k8s-blackbox-coverage@5476e62a23a6d48d48ff5c9f4748cecde6e8ae32
+        with:
+          mode: ${{ inputs.blackbox_mode }}
