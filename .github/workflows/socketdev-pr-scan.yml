@@ -7,12 +7,12 @@
 # Four things here are not obvious:
 #
 # 1. Empty baseline scan. Each run compares the PR with its own empty scan, so
-#    every finding is new and the whole snapshot is reported. Compared with the
-#    head scan of the default branch, Socket Python CLI 2.13.2 leaves out the
-#    findings of packages it counts as updated or replaced, even with
-#    --strict-blocking.
-# 2. EVENT_ACTION=synchronize. The CLI skips the scan and exits 0 on a reopened
-#    PR. Forcing one supported action keeps every PR event on the same scan path.
+#    every finding of the branch is reported. The CLI can find a scan to
+#    compare with by itself, but only with an API key that has the repo:list
+#    scope, which ours does not have.
+# 2. EVENT_ACTION=synchronize. The CLI scans only some PR actions and exits 0
+#    on the rest. Forcing one supported action keeps every PR event on the same
+#    scan path.
 # 3. Reachability with a fallback. The scan runs with --reach, which lowers
 #    findings the code cannot reach. If that attempt exits 3 without a report,
 #    the step scans again without --reach. A repository skips the analysis by
@@ -37,8 +37,60 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A fork PR gets no secrets, so Socket cannot scan it. It passes only when it
+  # changes none of the files Socket scans.
+  fork:
+    name: Socket fork PR check
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the list of files Socket scans
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lidofinance/actions
+          ref: ${{ github.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Fail when the fork PR changes dependency manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # One file name pattern per line; update_socket_supported_files.py rewrites it.
+          PATTERNS: tooling/.github/tools/socket-supported-files.txt
+        run: |
+          # One line per file. A renamed file has both names: a manifest renamed away is a change too.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+            --jq '.[] | [.filename, (.previous_filename // empty)] | @tsv' > files.txt
+          python3 - <<'EOF'
+          import fnmatch, os, sys
+
+          patterns = open(os.environ['PATTERNS']).read().lower().split()
+          if not patterns:
+              print('::error::The list of files Socket scans is empty.')
+              sys.exit(1)
+          entries = open('files.txt').read().splitlines()
+          files = [name for entry in entries for name in entry.split('\t')]
+          # A pattern matches the end of a path, in any directory.
+          manifests = [f for f in files
+                       if any(fnmatch.fnmatch('/' + f.lower(), '*/' + p) for p in patterns)]
+          for f in manifests:
+              print(f'::error::Dependency manifest changed: {f}')
+          # GitHub lists at most 3000 files of a PR, so a larger PR is not fully checked.
+          if manifests or len(entries) >= 3000:
+              print('::error::Socket cannot scan a PR from a fork. A maintainer has to push this branch to '
+                    f"{os.environ['GITHUB_REPOSITORY']} and open the PR from there.")
+              sys.exit(1)
+          print('::notice::Not scanned: a PR from a fork. It changes no dependency manifests.')
+          EOF
+
   scan:
     name: Socket dependency security
+    if: github.event.pull_request.head.repo.full_name == github.repository || github.event_name == 'merge_group'
     runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
     timeout-minutes: 12 # one scan takes 1-3 minutes; a stuck Socket request would otherwise hold the job
     defaults:
@@ -52,12 +104,12 @@ jobs:
       # Set explicitly so that no .env file in the PR can redirect the API key elsewhere.
       BASE_API_URL: https://api.socket.dev/v0
       # The reachability engine (Coana CLI). Update together with the CLI lock file.
-      REACH_ENGINE_VERSION: 15.15.2
+      REACH_ENGINE_VERSION: 15.15.12
     steps:
       - name: Fail on merge queue events (not supported yet)
         if: github.event_name == 'merge_group'
         run: |
-          echo '::error::Socket Python CLI 2.13.2 cannot scan merge_group events. Add merge queue support before enforcing this workflow on repositories that use a merge queue.'
+          echo '::error::The Socket CLI cannot scan merge_group events. Add merge queue support before enforcing this workflow on repositories that use a merge queue.'
           exit 2
 
       - name: Check out the scanner lock file from the central repository
@@ -165,6 +217,7 @@ jobs:
           # --base-scan-id        compare with the empty baseline: every finding is new
           # --ignore-commit-files scan even when the PR touches no manifest file
           # --strict-blocking     fail on any Block, not only on new ones
+          # --no-default-branch   a PR scan never becomes the head scan of a branch
           # --disable-ignore      "@SocketSecurity ignore" PR comments have no effect
           # --disable-overview    one security comment, no second overview comment
           # --reach               analyse the code and lower findings that are not reachable
@@ -193,6 +246,7 @@ jobs:
               --base-scan-id "$BASELINE_SCAN_ID" \
               --ignore-commit-files \
               --strict-blocking \
+              --no-default-branch \
               --disable-ignore \
               --disable-overview \
               --json-file "$RUNNER_TEMP/socket/report.json" \

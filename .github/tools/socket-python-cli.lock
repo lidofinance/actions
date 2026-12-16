@@ -1,8 +1,8 @@
-# Socket Python CLI 2.13.2 and dependencies; CPython 3.12 / Linux x86_64.
+# Socket Python CLI 2.16.1 and dependencies; CPython 3.12 / Linux x86_64.
 # Install with pip --require-hashes --only-binary=:all:.
 
-socketsecurity==2.13.2 \
-    --hash=sha256:1feaf8fce4e435d66f8a6e6fd495d5cc87a28148742d83dfc4249731e88991a1
+socketsecurity==2.16.1 \
+    --hash=sha256:250d12480741d5dc97ec627ac84a2e43b21262a41076495918ad009a5e287953
 beautifulsoup4==4.15.0 \
     --hash=sha256:d6f88de62e1d4e38ecb1077eb9724cd0eff29d2a08ca16a401e9b9e93f117cf9
 brotli==1.2.1 \
@@ -17,22 +17,22 @@ GitPython==3.2.1 \
     --hash=sha256:d66b0832aa8755c1a84892937282df0befb16c97e5a64aeebd68be9c5e323f53
 idna==3.20 \
     --hash=sha256:ab7ae7122974553370f0bdb919e1a960b2cd1bc1ef0276416d896db81c14582c
-Markdown==3.11.3 \
-    --hash=sha256:e1a31a112232504d753e5c01bb8c2de90d3f0ba986b063e10770cf7695b09e73
+Markdown==3.11.4 \
+    --hash=sha256:2e30b19cead1968f391206e184ca67dfe6805c2eb8f383fb07b4dc90f8288075
 mdutils==1.8.1 \
     --hash=sha256:3d62d0a4d19fcd68d1daf956d1832f4a598663c73022bd95b09fae69c994b5ac
-packaging==26.3 \
-    --hash=sha256:d7193f7c8e4e93f444fde0262bf90af30e16fa0ad0ad44cb553c87339b23cd1c
-prettytable==3.18.0 \
-    --hash=sha256:b3346e0e6f79180833aebaac088ae926340586cf6d7d991b9eb125b65f72313a
+packaging==26.4 \
+    --hash=sha256:81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2
+prettytable==3.19.0 \
+    --hash=sha256:66d0eaf75f21198e92ce09e59a12c140be76c78b8a89252e7e87ac8994f96383
 python-dotenv==1.2.4 \
     --hash=sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc
 requests==2.34.2 \
     --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1c061f4907e278e0
 smmap==5.0.3 \
     --hash=sha256:c106e05d5a61449cf6ba9a1e650227ecfb141590d2a98412103ff35d89fc7b2f
-socketdev==3.6.3 \
-    --hash=sha256:ba5fb7bbce566ddd7c9ecdfbc37389708f5115f9edbb42eeff14ce7dc2278be8
+socketdev==3.6.4 \
+    --hash=sha256:01facf828a77916d31012e5a3a77c0fa8655036c61b009966073e42edda279eb
 soupsieve==4.1.3 \
     --hash=sha256:7a390d1a57d1ab7bb228531e9b8a750a5ebf87db774e0ef6faeeac057d22a5bf
 typing_extensions==4.16.0 \
@@ -42,5 +42,5 @@ urllib3==2.8.0 \
 wcwidth==0.9.5 \
     --hash=sha256:61ffb194ccf2224ff552b46912aa44f1bc841f8ef751b193335b317a286b7c03
 # Needed by the reachability engine (socketcli --reach).
-uv==0.13.7 \
-    --hash=sha256:2c9bdc4a872b60a93c5f26c0791089ea11585a4f9d3b3c017d78eb8487505e25
+uv==0.13.10 \
+    --hash=sha256:7cc9c41b43d583e34c781fd3446405b06e9c5fa2db468ce2a534d353db6429e5
