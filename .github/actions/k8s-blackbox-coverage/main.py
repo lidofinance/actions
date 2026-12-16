@@ -2,6 +2,7 @@
 
 import argparse
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -51,22 +52,33 @@ def probe_host(spec):
 def render(name, namespace, values):
     # Match the ApplicationSet's release and namespace, which may differ from
     # the generic chart smoke test. Dependencies were built by the lint step.
-    output = subprocess.check_output(
-        [
-            "helm",
-            "template",
-            "--namespace",
-            namespace,
-            "--values",
-            str(values),
-            "--skip-tests",
-            "--",
-            name,
-            str(values.parent.resolve()),
-        ],
-        stderr=subprocess.PIPE,
-    )
-    return yaml.safe_load_all(output)
+    command = [
+        "helm",
+        "template",
+        "--namespace",
+        namespace,
+        "--values",
+        str(values),
+        "--skip-tests",
+        "--",
+        name,
+        f"./{values.parent}",
+    ]
+    # Neither Helm stderr nor YAML error excerpts are safe to print in CI.
+    try:
+        output = subprocess.check_output(command, stderr=subprocess.PIPE)
+        yield from yaml.safe_load_all(output)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(
+            f"Helm render failed for {name} (exit code {exc.returncode}). "
+            f"Reproduce from the repository root: {shlex.join(command)}"
+        ) from None
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ValueError(
+            f"Invalid rendered YAML{location} for {name} with {values}"
+        ) from None
 
 
 def applications(env):
@@ -151,15 +163,10 @@ def check_environment(env, repository, branch):
                 ).startswith("monitoring.coreos.com/"):
                     if target := probe_host(spec):
                         covered.add(target)
-        except (
-            yaml.YAMLError,
-            subprocess.CalledProcessError,
-            TypeError,
-            AttributeError,
-            KeyError,
-        ) as exc:
-            # Rendered YAML can contain secrets. Report the source, not its contents.
-            raise ValueError(f"Cannot render or parse {name} with {values}") from exc
+        except (TypeError, AttributeError, KeyError):
+            raise ValueError(
+                f"Invalid rendered manifest structure for {name} with {values}"
+            ) from None
 
     for host in sorted(hosts.keys() - covered):
         values, ingress = hosts[host]

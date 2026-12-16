@@ -1,9 +1,10 @@
 import io
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import chdir, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,7 +17,6 @@ REPO = "lidofinance/helm-charts-demo"
 
 def ingress(*hosts, ingress_class="nginx-apps"):
     return {
-        "apiVersion": "networking.k8s.io/v1",
         "kind": "Ingress",
         "metadata": {"name": "api"},
         "spec": {
@@ -27,22 +27,17 @@ def ingress(*hosts, ingress_class="nginx-apps"):
 
 
 def probe(target, module="http_2xx", **labels):
+    labels = {"job": "http_api", "sensitivity": "medium", **labels}
     return {
         "apiVersion": "monitoring.coreos.com/v1alpha1",
         "kind": "ScrapeConfig",
         "spec": {
             "metricsPath": "/probe",
-            "fileSDConfigs": [
-                {"files": ["/etc/prometheus/configmaps/blackbox-sensors/http-*.yml"]}
-            ],
+            "fileSDConfigs": [{"files": ["/sensors/http-*.yml"]}],
             "params": {"module": [module], "target": [target]},
             "relabelings": [
                 {"targetLabel": key, "replacement": value}
-                for key, value in {
-                    "job": "http_api",
-                    "sensitivity": "medium",
-                    **labels,
-                }.items()
+                for key, value in labels.items()
             ],
         },
     }
@@ -53,48 +48,47 @@ class CoverageTests(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(chdir(tmp))
         Path("apps").mkdir()
-        self.renders = {}
+        self.helm = self.enterContext(patch.object(subprocess, "check_output"))
+        # Store Helm output in the chosen values file so a wrong selection matters.
+        self.helm.side_effect = lambda cmd, **kw: Path(
+            cmd[cmd.index("--values") + 1]
+        ).read_bytes()
 
-    def add_app(self, chart, *objects, env="prod", external=False, **overrides):
-        path = Path("apps") / f"apps-{'external-' if external else ''}{env}.yaml"
+    def add_app(
+        self, chart, *objects, env="prod", external=False, values=None, **options
+    ):
         app = dict(
             name=chart,
             chartPath=chart,
             repoURL=f"https://github.com/{REPO}.git",
             revision="main",
         )
-        app.update(overrides)
-        with path.open("a") as out:
+        app.update(options)
+        prefix = "apps-external" if external else "apps"
+        with Path(f"apps/{prefix}-{env}.yaml").open("a") as out:
             yaml.safe_dump([app], out)
         Path(chart).mkdir(exist_ok=True)
-        suffix = (
-            "." + app["namespace"].removeprefix("team-demo-")
-            if "namespace" in app
-            else ""
+        (Path(chart) / (values or f"values-k8s-{env}.yaml")).write_text(
+            yaml.safe_dump_all(objects)
         )
-        values = Path(chart) / f"values-k8s-{env}{suffix}.yaml"
-        values.touch()
-        self.renders[str(values)] = yaml.safe_dump_all(objects).encode()
 
     def run_lint(self, *args):
-        def helm(command, **kwargs):
-            return self.renders[command[command.index("--values") + 1]]
-
         output = io.StringIO()
         with (
             patch.object(sys, "argv", ["main.py", "--repository", REPO, *args]),
-            patch.object(subprocess, "check_output", side_effect=helm),
             redirect_stdout(output),
+            redirect_stderr(output),
         ):
             status = main.main()
         return status, output.getvalue()
 
-    def test_registered_checks_cover_each_public_host_across_team_namespaces(self):
+    def test_public_hosts_across_team_namespaces(self):
         self.add_app(
             "api",
             ingress("a.example", "b.example"),
             external=True,
             namespace="team-demo-api",
+            values="values-k8s-prod.api.yaml",
         )
         self.add_app(
             "checks",
@@ -109,19 +103,21 @@ class CoverageTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("prod: 2/2", log)
 
-    def test_environment_isolation_and_modes(self):
+    def test_only_checks_registered_for_this_environment_and_source_count(self):
+        target = probe("https://api.example")
         self.add_app("api", ingress("api.example"), env="prod-critical")
-        self.add_app("checks", probe("https://api.example"))
-        Path("checks/values-k8s-prod-critical.yaml").touch()  # No Argo CD registration.
+        self.add_app("checks", target)
+        Path("checks/values-k8s-prod-critical.yaml").write_text(yaml.safe_dump(target))
+        self.add_app("other", target, env="prod-critical", revision="dev")
+        self.add_app(
+            "wrong", target, env="prod-critical", repoURL="https://github.com/x/y.git"
+        )
         status, log = self.run_lint()
         self.assertEqual(status, 0)
         self.assertIn("::warning file=api/values-k8s-prod-critical.yaml", log)
         self.assertIn("api.example", log)
-        status, log = self.run_lint("--mode", "enforce")
-        self.assertEqual(status, 1)
-        self.assertIn("::error", log)
 
-    def test_wrong_protocol_disabled_alerts_and_lookalikes_do_not_count(self):
+    def test_enforce_only_accepts_active_https_checks_for_the_exact_host(self):
         self.add_app("api", ingress("api.example", "ok.example"))
         no_sensors = probe("https://api.example")
         no_sensors["spec"].pop("fileSDConfigs")
@@ -137,26 +133,35 @@ class CoverageTests(unittest.TestCase):
             probe("https://api.example", sensitivity="none"),
             probe("https://api.example", alerts="disabled"),
         )
-        status, log = self.run_lint()
-        self.assertEqual(status, 0)
-        self.assertEqual(log.count("::warning"), 1)
+        status, log = self.run_lint("--mode", "enforce")
+        self.assertEqual(status, 1)
+        self.assertEqual(log.count("::error"), 1)
         self.assertIn("api.example", log)
         self.assertNotIn("ok.example", log)
 
-    def test_unrelated_sources_cannot_provide_coverage(self):
-        self.add_app("api", ingress("api.example"))
-        self.add_app("other", probe("https://api.example"), revision="dev")
-        self.add_app(
-            "wrong", probe("https://api.example"), repoURL="https://github.com/x/y.git"
+    def test_helm_error_includes_reusable_command_without_private_output(self):
+        self.add_app("my chart", name="api")
+        self.helm.side_effect = subprocess.CalledProcessError(
+            7, "helm", output=b"private-values", stderr=b"private-error"
         )
-        status, log = self.run_lint("--mode", "enforce")
-        self.assertEqual(status, 1)
-        self.assertIn("api.example", log)
-
-    def test_invalid_render_fails_even_in_warning_mode_without_dumping_values(self):
-        self.add_app("api")
-        self.renders["api/values-k8s-prod.yaml"] = b"secret: [private-content"
         status, log = self.run_lint()
         self.assertEqual(status, 2)
-        self.assertIn("::error", log)
-        self.assertNotIn("private-content", log)
+        self.assertIn("exit code 7", log)
+        self.assertNotIn("private", log)
+        command = shlex.split(log[log.index("helm template") :])
+        self.assertEqual(command, self.helm.call_args.args[0])
+        self.assertIn("./my chart", command)
+
+    def test_bad_output_reports_location_or_structure_without_private_content(self):
+        self.add_app("api")
+        self.helm.side_effect = None
+        for data, reason in [
+            (b"secret: private-content\n]", "line 2, column 1"),
+            (b"kind: Ingress\nspec: private-content", "manifest structure"),
+        ]:
+            with self.subTest(reason=reason):
+                self.helm.return_value = data
+                status, log = self.run_lint()
+                self.assertEqual(status, 2)
+                self.assertIn(reason, log)
+                self.assertNotIn("private-content", log)
