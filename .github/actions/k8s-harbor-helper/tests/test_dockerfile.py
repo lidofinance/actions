@@ -171,6 +171,10 @@ class DockerfileReferencesTests(unittest.TestCase):
         self.assertEqual(
             self.images('ARG LONG=' + 'a' * 10000 + '\nFROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"]
         )
+        chain = 'FROM dhi.io/nginx:1 AS base\nONBUILD {}COPY --from=busybox:1 / /\nFROM base\n'
+        self.assertEqual(self.images(chain.format('\ufeffONBUILD ' * 100)), ["dhi.io/nginx:1", "busybox:1"])
+        with self.assertRaisesRegex(WorkflowError, "line 2: too many nested ONBUILD"):
+            self.images(chain.format('\ufeffONBUILD ' * 101))
 
     def test_ports_of_the_buildkit_splitters(self) -> None:
         self.assertEqual(_flags('--a="1 2" --b\\=3 "--c=4" x --d'), (['--a=1 2', '--b=3'], '"--c=4" x --d'))

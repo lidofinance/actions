@@ -18,6 +18,7 @@ from harbor_helper.config import TARGETS
 
 
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+MAX_ONBUILD = 100  # each level needs one more stage; a longer chain only slows the check
 MAX_WORD = 4096  # no image name is longer; variables that repeat variables grow without end
 IMAGE = re.compile(
     r"[a-z0-9]+(?:[._:-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
@@ -307,10 +308,13 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
         if instruction == "ONBUILD":
             # A later stage built FROM this one runs the trigger in this build. BuildKit
             # parses the trigger text again, as a Dockerfile of its own.
-            texts = [value]
+            texts, depth = [value], 0
             while texts:
                 for _, name, rest in _instructions(texts.pop(), line):
                     if name == "ONBUILD":  # accepted behind a byte order mark: a trigger of a trigger
+                        depth += 1
+                        if depth > MAX_ONBUILD:
+                            raise WorkflowError(f"Dockerfile line {line}: too many nested ONBUILD")
                         texts.append(rest)
                     elif name in {"COPY", "ADD", "RUN"}:
                         triggers.append((line, name, _flags(rest)[0]))
@@ -336,7 +340,7 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
                     # Docker ARG defaults may be quoted, but are never executed.
                     variables[name] = _word(default, variables, line)
                 elif name in variables:
-                    # Frontends before 1.14 clear the value here, newer ones keep it.
+                    # Frontends before 1.11 clear the value here, newer ones keep it.
                     raise WorkflowError(
                         f"Dockerfile line {line}: global ARG {name} is declared again without a default"
                     )
