@@ -67,14 +67,17 @@ class InstalledCliTests(unittest.TestCase):
 
 
 class ForksWorkflowTests(unittest.TestCase):
+    def condition(self, job):
+        return re.search(rf"(?m)^  {job}:\n(?:    .*\n)*?    if: >-\n((?:      .*\n)+)", FORKS_WORKFLOW).group(1)
+
+    def test_scan_with_the_api_key_never_runs_on_pull_request_target(self):
+        self.assertIn("(github.event_name == 'pull_request' &&", self.condition("scan"))
+        self.assertNotIn("pull_request_target", self.condition("scan"))
+        self.assertIn("github.event_name == 'pull_request_target' &&", self.condition("fork"))
+
     def test_steps_are_the_steps_of_the_pr_workflow(self):
         steps = r"(?m)^      - name: .*\n(?:(?:        .*)?\n)+"
         self.assertEqual(re.findall(steps, FORKS_WORKFLOW), re.findall(steps, PR_WORKFLOW))
-
-    def test_only_the_fork_check_runs_on_pull_request_target(self):
-        conditions = re.findall(r"(?m)^    if: >-\n((?:      .*\n)+)", FORKS_WORKFLOW)
-        self.assertEqual(len(conditions), 2)
-        self.assertEqual([c.count("'pull_request_target'") for c in conditions], [1, 0])
 
 
 class ForkCheckTests(unittest.TestCase):
