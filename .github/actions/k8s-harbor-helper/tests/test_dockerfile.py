@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from harbor_helper.common import WorkflowError
-from harbor_helper.dockerfile import check_dhi, image_references
+from harbor_helper.dockerfile import _flags, _mount_options, _words, check_dhi, image_references
 
 
 class DockerfileReferencesTests(unittest.TestCase):
@@ -86,6 +86,110 @@ class DockerfileReferencesTests(unittest.TestCase):
             'ARG BASE=alpine:3\nFROM $BASE\n'
         ), ["dhi.io/node:22", "dhi.io/node:22"])
 
+    def test_text_is_cut_into_lines_words_and_flags_as_buildkit_cuts_it(self) -> None:
+        for text in (
+            'RUN echo \\\\\nFROM busybox:1\n',  # two backslashes do not continue a line
+            'RUN echo \\\u00a0\nFROM busybox:1\n',  # nor does a backslash before other whitespace
+            'RUN echo \\\x0b\nFROM busybox:1\n',
+            'RUN echo \\\n\x1c\nFROM busybox:1\n',  # \x1c is not whitespace: the RUN ends there
+            'COPY --link\x0b--from=busybox:1 /a /b\n',  # flags are split at \v, \f
+            'COPY --chown=1\u00a0--from=busybox:1 /a /b\n',  # and at the bytes 0x85 and 0xa0
+            'COPY --chown=1\\\n  --from=busybox:1 /a /b\n',  # a continued line keeps its indent
+            "COPY --'fr\\om'=busybox:1 /a /b\n",  # a backslash escapes inside quotes too
+            'RUN --mount="type=bind,fr\\om=busybox:1,target=/x" true\n',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    self.images('FROM dhi.io/nginx:1\n' + text), ["dhi.io/nginx:1", "busybox:1"]
+                )
+        # A stage built FROM another stage runs its ONBUILD triggers.
+        self.assertEqual(self.images(
+            'FROM dhi.io/nginx:1 AS base\nONBUILD COPY --from=busybox:1 /a /b\n'
+            'ONBUILD\tRUN --mount=from=alpine:3,target=/m true\nFROM base\n'
+        ), ["dhi.io/nginx:1", "busybox:1", "alpine:3"])
+        # One ARG may declare several variables.
+        self.assertEqual(self.images(
+            'ARG BASE=dhi.io/nginx:1\nARG X=1 BASE=busybox:1\nFROM $BASE\n'
+        ), ["busybox:1"])
+        # A number names a stage in COPY --from, and an image in RUN --mount.
+        self.assertEqual(self.images(
+            'FROM dhi.io/nginx:1\nCOPY --from=0 /a /b\nRUN --mount=from=0,target=/m true\n'
+        ), ["dhi.io/nginx:1", "0"])
+
+    def test_standard_frontend_is_accepted_in_every_directive_form(self) -> None:
+        for directive in (
+            '# syntax=docker/dockerfile:1', '// syntax=docker/dockerfile:1.9',
+            '# syntax=docker/dockerfile:1 \t', '# syntax=docker/dockerfile:1.14.1',
+            '# syntax=docker.io/docker/dockerfile:1.29.0',
+        ):
+            with self.subTest(directive=directive):
+                self.assertEqual(self.images(f'{directive}\nFROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"])
+
+    def test_a_word_is_read_in_one_pass_as_buildkit_reads_it(self) -> None:
+        arguments = 'ARG e=busybox\nARG evil=dhi.io/nginx:1\n'
+        # A quote or an escape ends the variable name: this is $e, not $evil.
+        for word in ("$e''vil", '$e""vil', '$e\\vil', '${e}vil', '"$e"vil'):
+            with self.subTest(word=word):
+                self.assertEqual(self.images(arguments + f'FROM {word}\n'), ["busyboxvil"])
+        self.assertEqual(self.images(arguments + "ARG ref=$e''vil\nFROM $ref\n"), ["busyboxvil"])
+        self.assertEqual(self.images(arguments + 'FROM "$evil"\n'), ["dhi.io/nginx:1"])
+        self.assertEqual(self.images('FROM "dhi.io"/\'nginx\':\\1\n'), ["dhi.io/nginx:1"])
+
+    def test_onbuild_triggers_are_read_as_buildkit_reads_them(self) -> None:
+        # The trigger text is parsed again, so a byte order mark before it is dropped.
+        self.assertEqual(self.images(
+            'FROM dhi.io/nginx:1 AS base\nONBUILD \ufeffCOPY --from=busybox:1 /a /b\nFROM base\n'
+        ), ["dhi.io/nginx:1", "busybox:1"])
+        # It runs in a later stage, so it may name a stage declared after it.
+        references = image_references(
+            'FROM dhi.io/nginx:1 AS base\nONBUILD COPY --from=tools /t /t\nONBUILD COPY --from=1 /t /t\n'
+            'ONBUILD RUN --mount=from=alpine:3,target=/m true\nFROM dhi.io/node:22 AS tools\nFROM base\n', {}
+        )
+        self.assertEqual(
+            [(reference.line, reference.instruction, reference.image) for reference in references],
+            [(1, "FROM", "dhi.io/nginx:1"), (5, "FROM", "dhi.io/node:22"), (4, "ONBUILD RUN", "alpine:3")],
+        )
+        # Behind a byte order mark BuildKit accepts a trigger of a trigger.
+        self.assertEqual(self.images(
+            'FROM dhi.io/nginx:1 AS base\nONBUILD \ufeffONBUILD COPY --from=busybox:1 /a /b\n'
+            'ONBUILD \ufeffONBUILD \ufeffONBUILD RUN --mount=from=alpine:3,target=/m true\n'
+            'FROM base AS next\nFROM next\n'
+        ), ["dhi.io/nginx:1", "busybox:1", "alpine:3"])
+        with self.assertRaisesRegex(WorkflowError, "line 3: missing instruction arguments"):
+            self.images('FROM dhi.io/nginx:1 AS base\n\nONBUILD HEALTHCHECK\nFROM base\n')
+
+    def test_values_buildkit_sets_itself_or_that_grow_without_end(self) -> None:
+        # BuildKit puts its own value into SOURCE_DATE_EPOCH, so FROM cannot rely on the default.
+        self.assertEqual(
+            self.images('ARG SOURCE_DATE_EPOCH=1700000000\nFROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"]
+        )
+        with self.assertRaisesRegex(WorkflowError, "unresolved image ARG SOURCE_DATE_EPOCH"):
+            self.images('ARG SOURCE_DATE_EPOCH=hi.io\nFROM d${SOURCE_DATE_EPOCH}/nginx:1\n')
+        # Another ARG may use it, as long as the value does not reach FROM.
+        derived = 'ARG SOURCE_DATE_EPOCH=0\nARG CREATED=$SOURCE_DATE_EPOCH\n'
+        self.assertEqual(self.images(derived + 'FROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"])
+        with self.assertRaisesRegex(WorkflowError, "line 3: unresolved image ARG SOURCE_DATE_EPOCH"):
+            self.images(derived + 'FROM dhi.io/nginx:$CREATED\n')
+        doubling = 'ARG a0=aaaaaaaa\n' + ''.join(f'ARG a{n + 1}=$a{n}$a{n}\n' for n in range(60))
+        with self.assertRaisesRegex(WorkflowError, "image ARG value is too long"):
+            self.images(doubling + 'FROM dhi.io/nginx:1\n')
+        self.assertEqual(
+            self.images('ARG LONG=' + 'a' * 10000 + '\nFROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"]
+        )
+        chain = 'FROM dhi.io/nginx:1 AS base\nONBUILD {}COPY --from=busybox:1 / /\nFROM base\n'
+        self.assertEqual(self.images(chain.format('\ufeffONBUILD ' * 100)), ["dhi.io/nginx:1", "busybox:1"])
+        with self.assertRaisesRegex(WorkflowError, "line 2: too many nested ONBUILD"):
+            self.images(chain.format('\ufeffONBUILD ' * 101))
+
+    def test_ports_of_the_buildkit_splitters(self) -> None:
+        self.assertEqual(_flags('--a="1 2" --b\\=3 "--c=4" x --d'), (['--a=1 2', '--b=3'], '"--c=4" x --d'))
+        self.assertEqual(_flags('--a -- --b'), (['--a'], ' --b'))
+        self.assertEqual(_words('A=1 B="2 3" C=\\ 4 D'), ['A=1', 'B="2 3"', 'C=\\ 4', 'D'])
+        self.assertEqual(_mount_options('a=1,"b=2,3","c=""4""",', 1), ['a=1', 'b=2,3', 'c="4"', ''])
+        for value in ('a="1"', '"a=1', '"a=1"b'):
+            with self.subTest(value=value), self.assertRaises(WorkflowError):
+                _mount_options(value, 1)
+
     def test_unsupported_or_ambiguous_syntax_fails_closed(self) -> None:
         for text in (
             'FROM $MISSING\n',
@@ -95,6 +199,28 @@ class DockerfileReferencesTests(unittest.TestCase):
             '# escape=`\nFROM dhi.io/nginx:1\n',
             '# syntax=attacker/frontend:1\nFROM dhi.io/nginx:1\n',
             '\ufeff# syntax=attacker/frontend:1\nFROM dhi.io/nginx:1\n',
+            '# syntax=attacker/frontend:1 docker/dockerfile:1\nFROM dhi.io/nginx:1\n',
+            '# syntax=docker/dockerfile:1\rx\nFROM dhi.io/nginx:1\n',
+            '# syntax=dockerzio/docker/dockerfile:1\nFROM dhi.io/nginx:1\n',
+            # Frontends before 1.2 read these two lines as COPY --chown=1 --from=busybox:1.
+            '# syntax=docker/dockerfile:1.1\nFROM dhi.io/nginx:1\nCOPY --chown=\\\\\n1 --from=busybox:1 /a /b\n',
+            '# syntax=docker/dockerfile:1.0.2\nFROM dhi.io/nginx:1\n',
+            # Frontends 1.2 and 1.3 do not continue the RUN line; the newer ones do.
+            '# syntax=docker/dockerfile:1.2\nFROM dhi.io/nginx:1\nRUN echo \\\r\r\nCOPY --from=busybox:1 /a /b\n',
+            '# syntax=docker/dockerfile:1.8\nFROM dhi.io/nginx:1\n',
+            # Frontends before 1.11 clear the value at the second ARG, the newer ones keep it.
+            'ARG P=dhi.io/\nARG P\nFROM ${P}nginx:1\n',
+            # A quoted or escaped "$" stays in the text.
+            "ARG BASE=dhi.io/nginx:1\nFROM '$BASE'\n",
+            'ARG BASE=dhi.io/nginx:1\nFROM \\$BASE\n',
+            'FROM dhi.io/nginx:1\nCOPY --from=' + '9' * 5000 + ' /a /b\n',
+            '# syntax=docker/dockerfile:1@sha256:' + 'a' * 64 + '\nFROM dhi.io/nginx:1\n',
+            '# syntax=docker/dockerfile:1.29.0@sha256:' + 'a' * 64 + '\nFROM dhi.io/nginx:1\n',
+            '// syntax=attacker/frontend:1\nFROM dhi.io/nginx:1\n',
+            '#!/bin/sh\n//SYNTAX = attacker/frontend:1\nFROM dhi.io/nginx:1\n',
+            '{"syntax": "attacker/frontend:1"}\n',
+            'FROM dhi.io/nginx:1\rFROM busybox:1\n',
+            'ARG --x BASE=busybox:1\nFROM dhi.io/nginx:1\n',
             'FROM dhi.io/nginx:1\nCOPY --from=99 /bin/a /bin/a\n',
             'ARG BASE=dhi.io/node:22\nFROM $BASE\nARG BASE=nginx\n'
             'RUN --mount=from=${BASE},target=/test echo test\n',

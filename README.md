@@ -199,16 +199,10 @@ Allowing images without a DHI base is a temporary rollout exception, not a
 permanent relaxation of the base-image policy.
 This conservative static check currently rejects heredocs, non-default escape
 characters, custom `# syntax=` frontends, advanced variable substitutions, and
-variable image sources outside `FROM`. Use the standard Dockerfile frontend.
+variable image sources outside `FROM`. Use the standard Dockerfile frontend:
+`docker/dockerfile:1`, or `1.9` and newer, without a digest.
 This is not a provenance guarantee: it does not verify image signatures, detect
 arbitrary downloads in `RUN`, or certify other registry mirrors as DHI images.
-
-Known limitation / TODO before restoring mandatory DHI enforcement: BuildKit
-also detects alternative frontend directives such as `// syntax=...`, which
-this static parser does not currently validate. A custom frontend can interpret
-the build definition differently from the checked `FROM` lines. Harden this
-boundary separately; do not treat the advisory DHI check as proof of the base
-image. See [BuildKit frontend detection](https://github.com/moby/buildkit/blob/v0.34.2/frontend/dockerfile/parser/directives.go#L117-L126).
 
 DHI exceptions are not required: the workflow does not load them, so every
 non-DHI reference is reported. The helper still supports them; the rest of
