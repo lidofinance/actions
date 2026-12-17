@@ -200,7 +200,6 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
           SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
 
-      # DHI exceptions are not required.
       # - name: Download trusted DHI exceptions
       #   id: dhi-policy
       #   continue-on-error: true

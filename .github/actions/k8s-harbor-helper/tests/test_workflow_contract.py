@@ -307,7 +307,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIsNotNone(check)
         self.assertIn("DOCKERFILE: ${{ steps.context.outputs.dockerfile }}", check.group())
         self.assertIn("TARGET: ${{ inputs.target }}", check.group())
-        self.assertNotIn("\n          DHI_POLICY:", check.group())  # exceptions are not required
+        self.assertNotIn("\n          DHI_POLICY:", check.group())
         for argument, output in (
             ("BUILD_VERSION", "image_tag"), ("BUILD_BRANCH", "source_branch"),
             ("BUILD_COMMIT", "source_sha"),
