@@ -19,6 +19,7 @@ from harbor_helper.config import TARGETS
 
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 MAX_ONBUILD = 100  # each level needs one more stage; a longer chain only slows the check
+UNKNOWN = "\x00"  # stands for a value this check cannot know; a Dockerfile has no NUL bytes
 MAX_WORD = 4096  # no image name is longer; variables that repeat variables grow without end
 IMAGE = re.compile(
     r"[a-z0-9]+(?:[._:-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
@@ -333,7 +334,8 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
                 if NAME.fullmatch(name) is None:
                     raise WorkflowError(f"Dockerfile line {line}: invalid global ARG")
                 if name == "SOURCE_DATE_EPOCH":
-                    continue  # BuildKit puts its own value here, so FROM cannot use it
+                    variables[name] = UNKNOWN  # BuildKit puts its own value here
+                    continue
                 if name in build_args:
                     variables[name] = build_args[name]
                 elif separator:
@@ -352,7 +354,10 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
                 not flag.startswith("--platform=") for flag in flags
             ):
                 raise WorkflowError(f"Dockerfile line {line}: unsupported FROM syntax")
-            add(_word(words[0], variables, line), line, instruction)
+            image = _word(words[0], variables, line)
+            if UNKNOWN in image:
+                raise WorkflowError(f"Dockerfile line {line}: unresolved image ARG SOURCE_DATE_EPOCH")
+            add(image, line, instruction)
             if len(words) == 3:
                 if (
                     words[1].upper() != "AS"

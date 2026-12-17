@@ -138,7 +138,7 @@ class DockerfileReferencesTests(unittest.TestCase):
     def test_onbuild_triggers_are_read_as_buildkit_reads_them(self) -> None:
         # The trigger text is parsed again, so a byte order mark before it is dropped.
         self.assertEqual(self.images(
-            'FROM dhi.io/nginx:1 AS base\nONBUILD ﻿COPY --from=busybox:1 /a /b\nFROM base\n'
+            'FROM dhi.io/nginx:1 AS base\nONBUILD \ufeffCOPY --from=busybox:1 /a /b\nFROM base\n'
         ), ["dhi.io/nginx:1", "busybox:1"])
         # It runs in a later stage, so it may name a stage declared after it.
         references = image_references(
@@ -151,8 +151,8 @@ class DockerfileReferencesTests(unittest.TestCase):
         )
         # Behind a byte order mark BuildKit accepts a trigger of a trigger.
         self.assertEqual(self.images(
-            'FROM dhi.io/nginx:1 AS base\nONBUILD ﻿ONBUILD COPY --from=busybox:1 /a /b\n'
-            'ONBUILD ﻿ONBUILD ﻿ONBUILD RUN --mount=from=alpine:3,target=/m true\n'
+            'FROM dhi.io/nginx:1 AS base\nONBUILD \ufeffONBUILD COPY --from=busybox:1 /a /b\n'
+            'ONBUILD \ufeffONBUILD \ufeffONBUILD RUN --mount=from=alpine:3,target=/m true\n'
             'FROM base AS next\nFROM next\n'
         ), ["dhi.io/nginx:1", "busybox:1", "alpine:3"])
         with self.assertRaisesRegex(WorkflowError, "line 3: missing instruction arguments"):
@@ -165,6 +165,11 @@ class DockerfileReferencesTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(WorkflowError, "unresolved image ARG SOURCE_DATE_EPOCH"):
             self.images('ARG SOURCE_DATE_EPOCH=hi.io\nFROM d${SOURCE_DATE_EPOCH}/nginx:1\n')
+        # Another ARG may use it, as long as the value does not reach FROM.
+        derived = 'ARG SOURCE_DATE_EPOCH=0\nARG CREATED=$SOURCE_DATE_EPOCH\n'
+        self.assertEqual(self.images(derived + 'FROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"])
+        with self.assertRaisesRegex(WorkflowError, "line 3: unresolved image ARG SOURCE_DATE_EPOCH"):
+            self.images(derived + 'FROM dhi.io/nginx:$CREATED\n')
         doubling = 'ARG a0=aaaaaaaa\n' + ''.join(f'ARG a{n + 1}=$a{n}$a{n}\n' for n in range(60))
         with self.assertRaisesRegex(WorkflowError, "image ARG value is too long"):
             self.images(doubling + 'FROM dhi.io/nginx:1\n')
@@ -203,7 +208,7 @@ class DockerfileReferencesTests(unittest.TestCase):
             # Frontends 1.2 and 1.3 do not continue the RUN line; the newer ones do.
             '# syntax=docker/dockerfile:1.2\nFROM dhi.io/nginx:1\nRUN echo \\\r\r\nCOPY --from=busybox:1 /a /b\n',
             '# syntax=docker/dockerfile:1.8\nFROM dhi.io/nginx:1\n',
-            # Frontends before 1.14 clear the value at the second ARG, the newer ones keep it.
+            # Frontends before 1.11 clear the value at the second ARG, the newer ones keep it.
             'ARG P=dhi.io/\nARG P\nFROM ${P}nginx:1\n',
             # A quoted or escaped "$" stays in the text.
             "ARG BASE=dhi.io/nginx:1\nFROM '$BASE'\n",
