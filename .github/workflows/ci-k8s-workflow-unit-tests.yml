@@ -4,8 +4,7 @@ on:
   pull_request:
     paths:
       - ".github/actions/k8s-harbor-helper/**"
-      - ".github/tools/dhi_check.py"
-      - ".github/tools/tests/test_dhi_check.py"
+      - ".github/actions/dhi-check/**"
       - ".github/workflows/ci-k8s-workflow-unit-tests.yml"
       - ".github/workflows/dhi-check.yml"
       - ".github/workflows/k8s-build-push-harbor.yml"
@@ -15,8 +14,7 @@ on:
       - main
     paths:
       - ".github/actions/k8s-harbor-helper/**"
-      - ".github/tools/dhi_check.py"
-      - ".github/tools/tests/test_dhi_check.py"
+      - ".github/actions/dhi-check/**"
       - ".github/workflows/ci-k8s-workflow-unit-tests.yml"
       - ".github/workflows/dhi-check.yml"
       - ".github/workflows/k8s-build-push-harbor.yml"
@@ -52,4 +50,4 @@ jobs:
 
       - name: Run DHI check tests
         shell: bash
-        run: python3 -m unittest discover --start-directory .github/tools/tests --pattern 'test_dhi_check.py' --verbose
+        run: python3 -m unittest discover --start-directory .github/actions/dhi-check/tests --pattern 'test_*.py' --verbose

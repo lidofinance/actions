@@ -7,6 +7,7 @@ name, or whose text cannot be read, is listed apart, as not checked. The
 repository is untrusted: its files are only read, and their text reaches the
 output only after the checks below.
 """
+# Standard library only: -I keeps this directory off the import path.
 import os
 import re
 import subprocess

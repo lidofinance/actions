@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'actions/k8s-harbor-helper'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'k8s-harbor-helper'))
 import dhi_check  # noqa: E402
 from harbor_helper.dockerfile import DHI_PREFIXES  # noqa: E402
 
