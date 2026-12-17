@@ -1,0 +1,320 @@
+# The Socket PR scan for private repositories that take PRs from forks. Selected
+# from an organization ruleset in place of socketdev-pr-scan.yml; the steps of
+# both files are the same.
+#
+# A fork PR starts no pull_request run in a private repository, so its check
+# runs on pull_request_target. That job reads the list of changed files and
+# never checks out or runs the code of the PR.
+
+name: Socket
+
+on:
+  pull_request:
+  pull_request_target:
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: write # the CLI creates and updates its own PR comment
+
+concurrency:
+  # The event is in the group, so the two runs of one PR do not cancel each other.
+  group: socket-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Socket does not scan a fork PR. It passes only when it changes none of the
+  # files Socket scans.
+  fork:
+    name: Socket fork PR check
+    if: >-
+      github.repository != 'lidofinance/actions' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Check out the list of files Socket scans
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lidofinance/actions
+          ref: ${{ github.workflow_sha }}
+          path: tooling
+          persist-credentials: false
+
+      - name: Fail when the fork PR changes dependency manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          # One file name pattern per line; update_socket_supported_files.py rewrites it.
+          PATTERNS: tooling/.github/tools/socket-supported-files.txt
+        run: |
+          # One line per file. A renamed file has both names: a manifest renamed away is a change too.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
+            --jq '.[] | [.filename, (.previous_filename // empty)] | @tsv' > files.txt
+          python3 - <<'EOF'
+          import fnmatch, os, sys
+
+          patterns = open(os.environ['PATTERNS']).read().lower().split()
+          if not patterns:
+              print('::error::The list of files Socket scans is empty.')
+              sys.exit(1)
+          entries = open('files.txt').read().splitlines()
+          files = [name for entry in entries for name in entry.split('\t')]
+          # A pattern matches the end of a path, in any directory.
+          manifests = [f for f in files
+                       if any(fnmatch.fnmatch('/' + f.lower(), '*/' + p) for p in patterns)]
+          for f in manifests:
+              print(f'::error::Dependency manifest changed: {f}')
+          # GitHub lists at most 3000 files of a PR, so a larger PR is not fully checked.
+          if manifests or len(entries) >= 3000:
+              print('::error::Socket cannot scan a PR from a fork. A maintainer has to push this branch to '
+                    f"{os.environ['GITHUB_REPOSITORY']} and open the PR from there.")
+              sys.exit(1)
+          print('::notice::Not scanned: a PR from a fork. It changes no dependency manifests.')
+          EOF
+
+  scan:
+    name: Socket dependency security
+    # Never on pull_request_target: this job runs the code of the PR next to the API key.
+    if: >-
+      github.repository != 'lidofinance/actions' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      github.event_name == 'merge_group')
+    runs-on: ubuntu-24.04 # the lock file is pinned to CPython 3.12 / Linux x86_64
+    timeout-minutes: 12 # one scan takes 1-3 minutes; a stuck Socket request would otherwise hold the job
+    defaults:
+      run:
+        shell: bash
+    env:
+      SCAN_REPO: ${{ github.event.repository.name }}
+      SCAN_BRANCH: ${{ github.head_ref }}
+      SCAN_COMMIT: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      # Set explicitly so that no .env file in the PR can redirect the API key elsewhere.
+      BASE_API_URL: https://api.socket.dev/v0
+      # The reachability engine (Coana CLI). Update together with the CLI lock file.
+      REACH_ENGINE_VERSION: 15.15.12
+    steps:
+      - name: Fail on merge queue events (not supported yet)
+        if: github.event_name == 'merge_group'
+        run: |
+          echo '::error::The Socket CLI cannot scan merge_group events. Add merge queue support before enforcing this workflow on repositories that use a merge queue.'
+          exit 2
+
+      - name: Check out the scanner lock file from the central repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: lidofinance/actions
+          ref: ${{ github.workflow_sha }} # same commit as this workflow file
+          path: tooling
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node.js for the reachability engine
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22' # the engine needs 22.13 or newer
+
+      - name: Install the hash-pinned Socket CLI
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: \
+            -r tooling/.github/tools/socket-python-cli.lock
+          socketcli --version
+          node --version
+          npm --version
+          uv --version
+
+      - name: Create the empty baseline scan
+        id: baseline
+        env:
+          SOCKET_SECURITY_API_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
+        run: |
+          : "${SOCKET_SECURITY_API_KEY:?SOCKET_SECURITY_API_KEY is not available to this repository or event}"
+          mkdir -p "$RUNNER_TEMP/socket" "$RUNNER_TEMP/socket-empty"
+          cd "$RUNNER_TEMP/socket-empty"
+
+          # The API accepts only known manifest names. An empty facts document is
+          # the placeholder the CLI itself uses for an empty scan.
+          echo '{"components": []}' > .socket.facts.json
+
+          # curl reads the API key from stdin, so the key never appears in a
+          # process argument list.
+          socket_api() {
+            printf 'user = "%s:"\n' "$SOCKET_SECURITY_API_KEY" |
+              curl -fsS --max-time 60 -K - "$@"
+          }
+
+          org="$(socket_api "$BASE_API_URL/organizations" |
+            jq -r '.organizations | to_entries | if length == 1 then .[0].value.slug else empty end')"
+          if [ -z "$org" ]; then
+            echo '::error::The Socket API key must belong to exactly one organization.'
+            exit 3
+          fi
+
+          # tmp=true keeps this service scan out of the Socket dashboard. The CLI
+          # has no flag for it, so this one request goes to the API directly.
+          socket_api -X POST \
+            -F '.socket.facts.json=@.socket.facts.json' \
+            "$BASE_API_URL/orgs/$org/full-scans?repo=$SCAN_REPO&branch=socket-empty-baseline&tmp=true" \
+            > "$RUNNER_TEMP/socket/baseline.json"
+
+          scan_id="$(jq -r '.id // empty' "$RUNNER_TEMP/socket/baseline.json")"
+          if [ -z "$scan_id" ]; then
+            echo '::error::Socket did not return the ID of the empty baseline scan.'
+            exit 3
+          fi
+          echo "scan_id=$scan_id" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SCAN_COMMIT }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fail when the PR contains a reachability facts file
+        # The CLI uploads every .socket.facts.json it finds, and Socket lowers
+        # findings based on that data. Only this workflow may produce that file,
+        # so one committed to the repository stops the job before the scan.
+        working-directory: candidate
+        run: |
+          found="$(find . -path ./.git -prune -o \( -type f -o -type l \) -name '.socket.facts.json*' -print)"
+          [ -z "$found" ] && exit 0
+          while IFS= read -r file; do
+            echo "::error::Reachability facts file committed to the repository: $file"
+          done <<< "$found"
+          echo '::error::Not scanned. Please contact SecOps to investigate the issue.'
+          exit 2
+
+      - name: Scan the PR snapshot and update the PR comment
+        working-directory: candidate
+        env:
+          SOCKET_SECURITY_API_KEY: ${{ secrets.SOCKET_SECURITY_API_KEY }}
+          GH_API_TOKEN: ${{ github.token }}
+          EVENT_ACTION: synchronize
+          BASELINE_SCAN_ID: ${{ steps.baseline.outputs.scan_id }}
+          REACHABILITY: ${{ vars.SOCKET_REACHABILITY }}
+          # The reachability engine downloads packages with npm. It must never run
+          # their install scripts in this step, which holds both tokens.
+          NPM_CONFIG_IGNORE_SCRIPTS: 'true'
+        run: |
+          # --base-scan-id        compare with the empty baseline: every finding is new
+          # --ignore-commit-files scan even when the PR touches no manifest file
+          # --strict-blocking     fail on any Block, not only on new ones
+          # --no-default-branch   a PR scan never becomes the head scan of a branch
+          # --disable-ignore      "@SocketSecurity ignore" PR comments have no effect
+          # --disable-overview    one security comment, no second overview comment
+          # --reach               analyse the code and lower findings that are not reachable
+          # --reach-disable-analytics  do not send analysis statistics to Socket
+          # --reach-version       the engine version; the same one this CLI release pins
+          #
+          # The reachability flags are kept in reach_flags, because the second attempt
+          # below runs the same command without them.
+          reach_flags=(
+            --reach
+            --reach-disable-analytics
+            --reach-version "$REACH_ENGINE_VERSION"
+          )
+          if [ "${REACHABILITY,,}" = off ]; then # any letter case
+            echo '::notice::Reachability analysis is switched off by the repository variable SOCKET_REACHABILITY.'
+            reach_flags=()
+          fi
+          scan() {
+            socketcli --scm github \
+              --owner "$GITHUB_REPOSITORY_OWNER" \
+              --repo "$SCAN_REPO" \
+              --branch "$SCAN_BRANCH" \
+              --commit-sha "$SCAN_COMMIT" \
+              --pr-number "$PR_NUMBER" \
+              --target-path . \
+              --base-scan-id "$BASELINE_SCAN_ID" \
+              --ignore-commit-files \
+              --strict-blocking \
+              --no-default-branch \
+              --disable-ignore \
+              --disable-overview \
+              --json-file "$RUNNER_TEMP/socket/report.json" \
+              --summary-file "$RUNNER_TEMP/socket/summary.txt" \
+              "${reach_flags[@]}"
+          }
+
+          status=0
+          scan || status=$?
+
+          # Exit 3 without a report: the first attempt failed before it assessed
+          # anything, most often in the reachability analysis. Scan again without it.
+          if [ "$status" -eq 3 ] && [ ! -s "$RUNNER_TEMP/socket/report.json" ] && [ "${#reach_flags[@]}" -gt 0 ]; then
+            echo '::warning::The first scan attempt produced no report. Scanning again without reachability analysis.'
+            touch "$RUNNER_TEMP/socket/reachability-fallback"
+            # Drop what the failed analysis left behind, so the second scan does not upload it.
+            find . -path ./.git -prune -o -name '.socket.facts.json*' -print0 | xargs -0 rm -f --
+            reach_flags=()
+            status=0
+            scan || status=$?
+          fi
+          exit "$status"
+
+      - name: Confirm that Socket compared the scan with the empty baseline
+        # A green scan step is not enough: the CLI exits 0 when it skips the scan
+        # or creates a plain full scan, and it never blocks on one. Runs after a
+        # Block failure too, but not after a cancel.
+        if: github.event_name == 'pull_request' && !cancelled()
+        env:
+          BASELINE_SCAN_ID: ${{ steps.baseline.outputs.scan_id }}
+        run: |
+          report="$RUNNER_TEMP/socket/report.json"
+          not_scanned() {
+            echo "::error::Treat this PR as not scanned: $1."
+            exit 3
+          }
+
+          # No report: the CLI left before it scanned, which it does with exit 0.
+          # .scan_failed is not checked: the CLI sets it to true for a Block finding.
+          [ -s "$report" ] ||
+            not_scanned 'the CLI wrote no report'
+
+          # The report holds a link to the result in Socket. Its form tells what the CLI did:
+          #   compared two scans:       .../diff/<baseline scan>/<PR scan>
+          #   one scan, no comparison:  .../sbom/<PR scan>
+          # Only the first form, with our baseline scan in it, counts as scanned.
+          # (When Socket marks a comparison incomplete, the CLI itself exits 3.)
+          result_link="$(jq -r '.diff_url' "$report")"
+          if [[ "$result_link" != *"/diff/$BASELINE_SCAN_ID/"* ]]; then
+            not_scanned 'the CLI did not compare this scan with the empty baseline scan'
+          fi
+
+      - name: Publish the job summary
+        if: always()
+        run: |
+          {
+            echo '## Socket dependency scan'
+            if [ -e "$RUNNER_TEMP/socket/reachability-fallback" ]; then
+              echo 'The scan with reachability analysis produced no report. These findings are reported without it. The reason is in the log of the scan step.'
+            fi
+            if [ -s "$RUNNER_TEMP/socket/summary.txt" ]; then
+              echo '```text'
+              # GitHub rejects step summaries above 1 MiB.
+              head -c 900000 "$RUNNER_TEMP/socket/summary.txt"
+              echo
+              echo '```'
+            else
+              echo 'No completed assessment. See the failed step.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scan results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: socket-report
+          path: ${{ runner.temp }}/socket/
+          retention-days: 7

@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 TOOLS = ROOT / ".github/tools"
 PR_WORKFLOW = (ROOT / ".github/workflows/socketdev-pr-scan.yml").read_text()
+FORKS_WORKFLOW = (ROOT / ".github/workflows/socketdev-pr-scan-forks.yml").read_text()
 RELEASE_WORKFLOW = (ROOT / ".github/workflows/socketdev-release-scan.yml").read_text()
 
 
@@ -63,6 +64,17 @@ class InstalledCliTests(unittest.TestCase):
         # A squash merge drops the pinned commit from the history of the branch.
         ancestor = subprocess.run(["git", "merge-base", "--is-ancestor", ref, "HEAD"], cwd=ROOT)
         self.assertEqual(ancestor.returncode, 0, f"{ref} is not in the history of this commit")
+
+
+class ForksWorkflowTests(unittest.TestCase):
+    def test_steps_are_the_steps_of_the_pr_workflow(self):
+        steps = r"(?m)^      - name: .*\n(?:(?:        .*)?\n)+"
+        self.assertEqual(re.findall(steps, FORKS_WORKFLOW), re.findall(steps, PR_WORKFLOW))
+
+    def test_only_the_fork_check_runs_on_pull_request_target(self):
+        conditions = re.findall(r"(?m)^    if: >-\n((?:      .*\n)+)", FORKS_WORKFLOW)
+        self.assertEqual(len(conditions), 2)
+        self.assertEqual([c.count("'pull_request_target'") for c in conditions], [1, 0])
 
 
 class ForkCheckTests(unittest.TestCase):
