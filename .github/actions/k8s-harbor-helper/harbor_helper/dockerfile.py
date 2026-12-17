@@ -18,6 +18,7 @@ from harbor_helper.config import TARGETS
 
 
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+MAX_WORD = 4096  # no image name is longer; variables that repeat variables grow without end
 IMAGE = re.compile(
     r"[a-z0-9]+(?:[._:-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
     r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?(?:@sha256:[0-9a-f]{64})?"
@@ -69,6 +70,8 @@ def _word(text: str, variables: Mapping[str, str], line: int) -> str:
                 raise WorkflowError(f"Dockerfile line {line}: unresolved image ARG {name[0]}")
             result += variables[name[0]]
             position = name.end() + braced
+            if len(result) > MAX_WORD:
+                raise WorkflowError(f"Dockerfile line {line}: image ARG value is too long")
         elif char == "\\":
             # Outside quotes a backslash escapes any character, inside double quotes only these.
             if not quote or text[position:position + 1] in ('"', "$", "\\"):
@@ -87,14 +90,14 @@ def _word(text: str, variables: Mapping[str, str], line: int) -> str:
     return result
 
 
-def _instructions(text: str) -> list[tuple[int, str, str]]:
+def _instructions(text: str, first: int = 1) -> list[tuple[int, str, str]]:
     """Joins continued lines and splits off the instruction name, as BuildKit does."""
     instructions = []
     # Docker also strips a UTF-8 BOM before interpreting parser directives.
     lines = [raw.rstrip("\r") for raw in text.removeprefix("\ufeff").split("\n")]
     number = 0
     while number < len(lines):
-        start = number + 1
+        start = number + first
         line = lines[number].lstrip(GO_SPACE)
         number += 1
         _check_directive(line)
@@ -304,10 +307,13 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
         if instruction == "ONBUILD":
             # A later stage built FROM this one runs the trigger in this build. BuildKit
             # parses the trigger text again, as a Dockerfile of its own.
-            triggers += [
-                (line, name, _flags(rest)[0])
-                for _, name, rest in _instructions(value) if name in {"COPY", "ADD", "RUN"}
-            ]
+            texts = [value]
+            while texts:
+                for _, name, rest in _instructions(texts.pop(), line):
+                    if name == "ONBUILD":  # accepted behind a byte order mark: a trigger of a trigger
+                        texts.append(rest)
+                    elif name in {"COPY", "ADD", "RUN"}:
+                        triggers.append((line, name, _flags(rest)[0]))
             continue
         if instruction not in {"ARG", "FROM", "COPY", "ADD", "RUN"}:
             continue
@@ -320,8 +326,10 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
             # One ARG may declare several variables.
             for word in _words(value):
                 name, separator, default = word.partition("=")
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None:
+                if NAME.fullmatch(name) is None:
                     raise WorkflowError(f"Dockerfile line {line}: invalid global ARG")
+                if name == "SOURCE_DATE_EPOCH":
+                    continue  # BuildKit puts its own value here, so FROM cannot use it
                 if name in build_args:
                     variables[name] = build_args[name]
                 elif separator:
@@ -476,8 +484,8 @@ def check_dhi(
                 )
                 for finding in findings:
                     # Dockerfile text must not leave the code span.
-                    text = " ".join(finding.replace("`", "'").split())
-                    summary.write(f"> - `{text}`\n")
+                    shown = " ".join(finding.replace("`", "'").split())
+                    summary.write(f"> - `{shown}`\n")
     if findings:
         for finding in findings:
             print(f"::warning::{escape_workflow_command('DHI: ' + finding)}")

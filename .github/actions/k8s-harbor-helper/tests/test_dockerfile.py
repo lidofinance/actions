@@ -149,6 +149,28 @@ class DockerfileReferencesTests(unittest.TestCase):
             [(reference.line, reference.instruction, reference.image) for reference in references],
             [(1, "FROM", "dhi.io/nginx:1"), (5, "FROM", "dhi.io/node:22"), (4, "ONBUILD RUN", "alpine:3")],
         )
+        # Behind a byte order mark BuildKit accepts a trigger of a trigger.
+        self.assertEqual(self.images(
+            'FROM dhi.io/nginx:1 AS base\nONBUILD ﻿ONBUILD COPY --from=busybox:1 /a /b\n'
+            'ONBUILD ﻿ONBUILD ﻿ONBUILD RUN --mount=from=alpine:3,target=/m true\n'
+            'FROM base AS next\nFROM next\n'
+        ), ["dhi.io/nginx:1", "busybox:1", "alpine:3"])
+        with self.assertRaisesRegex(WorkflowError, "line 3: missing instruction arguments"):
+            self.images('FROM dhi.io/nginx:1 AS base\n\nONBUILD HEALTHCHECK\nFROM base\n')
+
+    def test_values_buildkit_sets_itself_or_that_grow_without_end(self) -> None:
+        # BuildKit puts its own value into SOURCE_DATE_EPOCH, so FROM cannot rely on the default.
+        self.assertEqual(
+            self.images('ARG SOURCE_DATE_EPOCH=1700000000\nFROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"]
+        )
+        with self.assertRaisesRegex(WorkflowError, "unresolved image ARG SOURCE_DATE_EPOCH"):
+            self.images('ARG SOURCE_DATE_EPOCH=hi.io\nFROM d${SOURCE_DATE_EPOCH}/nginx:1\n')
+        doubling = 'ARG a0=aaaaaaaa\n' + ''.join(f'ARG a{n + 1}=$a{n}$a{n}\n' for n in range(60))
+        with self.assertRaisesRegex(WorkflowError, "image ARG value is too long"):
+            self.images(doubling + 'FROM dhi.io/nginx:1\n')
+        self.assertEqual(
+            self.images('ARG LONG=' + 'a' * 10000 + '\nFROM dhi.io/nginx:1\n'), ["dhi.io/nginx:1"]
+        )
 
     def test_ports_of_the_buildkit_splitters(self) -> None:
         self.assertEqual(_flags('--a="1 2" --b\\=3 "--c=4" x --d'), (['--a=1 2', '--b=3'], '"--c=4" x --d'))
