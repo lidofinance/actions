@@ -1,6 +1,7 @@
 # Warns in a PR comment about Dockerfile base images that are not Docker
-# Hardened Images. Selected from an organization ruleset; never blocks a merge:
-# every step has continue-on-error, so a failure only skips the comment.
+# Hardened Images. Selected from an organization ruleset. Only a failed checkout
+# fails the job: the steps after it have continue-on-error, so a failure there
+# only skips the comment.
 
 name: DHI
 
@@ -23,9 +24,7 @@ jobs:
     timeout-minutes: 12
     steps:
       - name: Checkout repository
-        id: repo
-        continue-on-error: true
-        timeout-minutes: 3 # under the job timeout, which would fail the check
+        timeout-minutes: 3
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.event.pull_request.head.sha }} # the lines the comment links to
@@ -33,8 +32,6 @@ jobs:
           persist-credentials: false
 
       - name: Checkout the check action
-        id: tooling
-        continue-on-error: true
         timeout-minutes: 2
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -53,8 +50,6 @@ jobs:
 
       - name: Find base images that are not DHI
         id: find
-        # An empty checkout would look like "no findings".
-        if: steps.repo.outcome == 'success' && steps.tooling.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 2
         uses: ./tooling/.github/actions/dhi-check
