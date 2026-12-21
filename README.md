@@ -775,11 +775,17 @@ Each team has its own GitHub App. `<TEAM>` is the value of
 `K8S_HELM_UPDATER_SI_APP_CLIENT_ID` and `K8S_HELM_UPDATER_SI_APP_PRIVATE_KEY`
 from the `preview` environment. The caller does not pass them.
 
+**Request the GitHub App through your DevOps Liaisons.** DevOps/SecOps creates the team's App, gives it `Contents: write`, installs
+it on the team's charts repository and shares its client ID and private key
+with the team lead. The team lead then adds them to the `preview`
+environments above.
+
 In the **charts repository**:
 
 - Create a `preview` branch with `previews/dev/` and `previews/staging/`
   folders. Argo CD watches this branch; the name is fixed.
-- Install the GitHub App with `Contents: write`.
+- The team's GitHub App must be installed here with `Contents: write`. DevOps
+  does this when the App is requested through the DevOps Liaisons.
 - Protect the `preview` branch so that only the GitHub App can update it.
 - Add the cleanup workflow described below.
 
@@ -865,9 +871,9 @@ overwriting that change.
 The workflow has one required input, `helm_updater_team`, as in
 `k8s-preview.yml`, and the caller passes `secrets: inherit`. In the charts repository, create a GitHub Environment named
 `preview` with the `K8S_HELM_UPDATER_<TEAM>_APP_CLIENT_ID` variable and the
-`K8S_HELM_UPDATER_<TEAM>_APP_PRIVATE_KEY` secret. The GitHub App must be
-installed on the charts repository with `Contents: write`. The workflow only
-cleans up the repository it runs in.
+`K8S_HELM_UPDATER_<TEAM>_APP_PRIVATE_KEY` secret. Use the same team GitHub
+App as for `k8s-preview.yml`, requested through the DevOps Liaisons. The
+workflow only cleans up the repository it runs in.
 
 #### Usage example
 
