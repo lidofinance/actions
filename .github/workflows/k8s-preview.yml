@@ -11,10 +11,6 @@ on:
         description: Pull request number in the caller repository
         required: true
         type: string
-      source_branch:
-        description: Optional expected PR head branch for existing callers
-        required: false
-        type: string
       target:
         description: Preview target (dev or staging)
         required: true
@@ -104,7 +100,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ inputs.pr_number }}
-          SOURCE_BRANCH: ${{ inputs.source_branch }}
           TARGET: ${{ inputs.target }}
           PREVIEW_ACTION: ${{ inputs.action }}
           APP: ${{ inputs.app }}
@@ -165,11 +160,9 @@ jobs:
           fi
 
           pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
-          sha=$(jq -r --arg repository "$GITHUB_REPOSITORY" --arg branch "$SOURCE_BRANCH" '
-            select(.head.repo.full_name == $repository and ($branch == "" or .head.ref == $branch))
-            | .head.sha' <<< "$pr")
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] ||
-            fail "Use a PR from this repository. If source_branch is supplied, it must match the PR head."
+          sha=$(jq -r --arg repository "$GITHUB_REPOSITORY" '
+            select(.head.repo.full_name == $repository) | .head.sha' <<< "$pr")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "Use a PR from this repository."
           [[ "$PREVIEW_ACTION" != deploy || "$(jq -r '.state' <<< "$pr")" == open ]] ||
             fail "Only an open PR can be deployed."
 
@@ -190,7 +183,7 @@ jobs:
       image_id: ${{ steps.build.outputs.image_id }}
     steps:
       - name: Checkout the validated PR commit
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
@@ -209,7 +202,7 @@ jobs:
 
       - name: Transfer the image to the publish job
         id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: preview-image-${{ github.run_attempt }}
           path: ${{ runner.temp }}/preview-image.tar
@@ -227,7 +220,7 @@ jobs:
       image_ref: ${{ steps.push.outputs.image_ref }}
     steps:
       - name: Download the built image
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.build.outputs.artifact_id }}
           merge-multiple: true
@@ -252,7 +245,7 @@ jobs:
 
       - name: Log in to dev Harbor
         if: inputs.target == 'dev'
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.HARBOR_DEV_REGISTRY }}
           username: ${{ vars.REGISTRY_USERNAME }}
@@ -260,7 +253,7 @@ jobs:
 
       - name: Log in to staging Harbor
         if: inputs.target == 'staging'
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ${{ env.HARBOR_STAGE_REGISTRY }}
           username: ${{ vars.REGISTRY_USERNAME }}
@@ -294,7 +287,7 @@ jobs:
           PR_NUMBER: ${{ inputs.pr_number }}
           APP: ${{ inputs.app }}
           CHARTS_REPOSITORY: ${{ inputs.charts_repository }}
-          CHARTS_REVISION: ${{ inputs.charts_revision || 'main' }}
+          CHARTS_REVISION: ${{ inputs.charts_revision }}
           CHART_PATH: ${{ inputs.chart_path || inputs.app }}
           NAME_PARAMETER: ${{ inputs.name_parameter }}
           ADDITIONAL_NAME_ALIASES: ${{ inputs.additional_name_aliases }}
@@ -334,16 +327,13 @@ jobs:
               output.write(f"descriptor<<PREVIEW_YAML\n{descriptor}PREVIEW_YAML\n")
           PY
 
+      # validate has already checked the team name format.
       - name: Check the team's GitHub App settings
         env:
           TEAM: ${{ inputs.helm_updater_team }}
           CLIENT_ID: ${{ vars[format('K8S_HELM_UPDATER_{0}_APP_CLIENT_ID', inputs.helm_updater_team)] }}
           HAS_PRIVATE_KEY: ${{ secrets[format('K8S_HELM_UPDATER_{0}_APP_PRIVATE_KEY', inputs.helm_updater_team)] != '' }}
         run: |
-          if [[ ! "$TEAM" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
-            echo "::error::helm_updater_team must be an upper-case team name such as SI or DEVOPS."
-            exit 1
-          fi
           if [[ -z "$CLIENT_ID" || "$HAS_PRIVATE_KEY" != true ]]; then
             echo "::error::Add the K8S_HELM_UPDATER_${TEAM}_APP_CLIENT_ID variable and the K8S_HELM_UPDATER_${TEAM}_APP_PRIVATE_KEY secret to the preview environment."
             exit 1

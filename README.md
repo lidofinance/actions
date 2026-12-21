@@ -729,7 +729,6 @@ Descriptors that have not been updated for 72 hours are removed by
 | `additional_name_aliases` | no | JSON list of other dependency aliases that also need unique resource names | `[]` |
 | `ingress_component` | no | Dependency alias to expose when more than one component defines an ingress | `""` |
 | `helm_updater_team` | yes | Upper-case team name of the GitHub App that writes to `charts_repository`, for example `SI` | - |
-| `source_branch` | no | If set, the pull request head branch must match it | `""` |
 
 The caller passes secrets with `secrets: inherit`, as for
 `k8s-build-push-harbor.yml`. The workflow reads the Harbor tokens and the

@@ -55,7 +55,6 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.charts-token.outputs.token }}
         run: |
-          yq --version
           cutoff=$(date -u -d '72 hours ago' +%s)
           ref_api="repos/$GITHUB_REPOSITORY/git/ref/heads/preview"
 
