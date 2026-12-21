@@ -689,6 +689,210 @@ caller. Use it only with the trusted reusable workflow from protected
 name selected for the requested target and never passes that token to the
 Docker build.
 
+### `k8s-preview.yml`
+
+This reusable workflow deploys a temporary preview stand for a pull request, or
+deletes one. A developer starts it by hand from the application repository.
+
+For `action: deploy` it:
+
+1. Checks the inputs and finds the head commit of the pull request. The pull
+   request must be open and come from a branch of the same repository; forks
+   are rejected.
+2. Builds the image from that commit and pushes it to the Harbor registry for
+   the selected target, tagged `pr-<number>`.
+3. Writes a preview descriptor to the team charts repository, on the `preview`
+   branch, at `previews/<target>/<app>-pr-<number>.yaml`. Argo CD picks the
+   descriptor up and deploys the chart with the image pinned to its digest.
+4. Comments on the pull request with the preview URL:
+   `https://<app>-<number>.<target>.branch-preview.org/`.
+
+For `action: delete` it removes the descriptor, and Argo CD removes the stand.
+Descriptors that have not been updated for 72 hours are removed by
+[`k8s-preview-cleanup.yml`](#k8s-preview-cleanupyml).
+
+#### Inputs
+
+| Name | Required | Description | Default |
+|------|----------|-------------|---------|
+| `action` | no | `deploy` or `delete` | `deploy` |
+| `pr_number` | yes | Pull request number in the application repository | - |
+| `target` | yes | `dev` or `staging` | - |
+| `app` | yes | App name, used in the descriptor, resource names and the preview URL | - |
+| `harbor_project` | yes | Team-owned Harbor project | - |
+| `image` | no | Image name inside the Harbor project | `app` |
+| `dockerfile` | no | Dockerfile path relative to the repository root | `Dockerfile` |
+| `charts_repository` | yes | `owner/repo` of the team charts repository that Argo CD reads | - |
+| `charts_revision` | no | Revision of `charts_repository` that contains the Helm chart | `main` |
+| `chart_path` | no | Chart path inside `charts_repository` | `app` |
+| `name_parameter` | no | Helm value that sets the resource name of the main component | `overrides.name` |
+| `additional_name_aliases` | no | JSON list of other dependency aliases that also need unique resource names | `[]` |
+| `ingress_component` | no | Dependency alias to expose when more than one component defines an ingress | `""` |
+| `helm_updater_team` | yes | Upper-case team name of the GitHub App that writes to `charts_repository`, for example `SI` | - |
+| `source_branch` | no | If set, the pull request head branch must match it | `""` |
+
+The caller passes secrets with `secrets: inherit`, as for
+`k8s-build-push-harbor.yml`. The workflow reads the Harbor tokens and the
+GitHub App key from the `preview` environment by fixed names (see
+[Required configuration](#required-configuration)). A caller that lists
+secrets one by one instead would hide the environment secrets from the
+workflow.
+
+`name_parameter` must point at the `name` value of the chart's dependency
+alias. Charts built from `k8s-helm-charts-template` with the `overrides` alias
+can keep the default. A chart that uses its own alias, for example
+`my-app`, sets `name_parameter: my-app.name`.
+
+The registry is chosen by `target`, the same way as in `k8s-build-push-harbor.yml`.
+The caller cannot change it.
+
+| Target | Registry | Secret |
+|--------|----------|--------|
+| `dev` | `registry.dev.k8s-dev.org` | `HARBOR_DEV_TOKEN` |
+| `staging` | `registry.staging.k8s-staging.org` | `HARBOR_STAGE_TOKEN` |
+
+#### Outputs
+
+| Name | Description |
+|------|-------------|
+| `image_ref` | Published image, pinned to its registry digest |
+| `descriptor` | Preview descriptor written to the charts repository |
+
+#### Required configuration
+
+In the **application repository**, create a GitHub Environment named
+`preview` with:
+
+| Kind | Name | Purpose |
+|------|------|---------|
+| Variable | `REGISTRY_USERNAME` | Harbor robot account name |
+| Secret | `HARBOR_DEV_TOKEN` | Harbor robot token for `dev` |
+| Secret | `HARBOR_STAGE_TOKEN` | Harbor robot token for `staging` |
+| Variable | `K8S_HELM_UPDATER_<TEAM>_APP_CLIENT_ID` | Client ID of the team's GitHub App that writes to the charts repository |
+| Secret | `K8S_HELM_UPDATER_<TEAM>_APP_PRIVATE_KEY` | Private key of that GitHub App |
+
+Each team has its own GitHub App. `<TEAM>` is the value of
+`helm_updater_team`: with `helm_updater_team: SI`, the workflow reads
+`K8S_HELM_UPDATER_SI_APP_CLIENT_ID` and `K8S_HELM_UPDATER_SI_APP_PRIVATE_KEY`
+from the `preview` environment. The caller does not pass them.
+
+In the **charts repository**:
+
+- Create a `preview` branch with `previews/dev/` and `previews/staging/`
+  folders. Argo CD watches this branch; the name is fixed.
+- Install the GitHub App with `Contents: write`.
+- Protect the `preview` branch so that only the GitHub App can update it.
+- Add the cleanup workflow described below.
+
+#### Usage example
+
+Add this workflow to the application repository, for example as
+`.github/workflows/preview.yaml`. Run it from the **Actions** tab and enter the
+pull request number.
+
+```yaml
+name: Preview stands management
+run-name: >-
+  ${{ format('{0} preview for PR #{1} ({2})', inputs.action, inputs.pr_number, inputs.preview_env) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Preview operation
+        default: deploy
+        type: choice
+        options: [deploy, delete]
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      preview_env:
+        description: Preview environment
+        required: true
+        type: choice
+        options: [dev, staging]
+
+permissions: {}
+
+jobs:
+  preview:
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: lidofinance/actions/.github/workflows/k8s-preview.yml@main
+    secrets: inherit
+    with:
+      helm_updater_team: <TEAM>  # for example SI
+      action: ${{ inputs.action }}
+      pr_number: ${{ inputs.pr_number }}
+      target: ${{ inputs.preview_env }}
+      app: <app-name>
+      harbor_project: <harbor-project>
+      charts_repository: lidofinance/<helm-charts-team>
+```
+
+If the chart has more than one component, give each component a unique name
+and choose the one that gets the ingress:
+
+```yaml
+    with:
+      # ...same inputs as above...
+      name_parameter: my-app.name
+      additional_name_aliases: '["my-app-worker"]'
+      ingress_component: my-app
+```
+
+To test a chart change that is not merged yet, point `charts_revision` at its
+branch:
+
+```yaml
+      charts_revision: my-chart-change
+```
+
+### `k8s-preview-cleanup.yml`
+
+This reusable workflow runs in the **charts repository**. It deletes preview
+descriptors on the `preview` branch whose `updated` time is more than 72
+hours old, in one commit made by the GitHub App. Argo CD then removes those
+stands. Deploying a preview again resets its 72 hours.
+
+It only changes the `preview` branch, whichever branch the caller runs on. If
+another preview is written while the cleanup runs, it scans again instead of
+overwriting that change.
+
+#### Required configuration
+
+The workflow has one required input, `helm_updater_team`, as in
+`k8s-preview.yml`, and the caller passes `secrets: inherit`. In the charts repository, create a GitHub Environment named
+`preview` with the `K8S_HELM_UPDATER_<TEAM>_APP_CLIENT_ID` variable and the
+`K8S_HELM_UPDATER_<TEAM>_APP_PRIVATE_KEY` secret. The GitHub App must be
+installed on the charts repository with `Contents: write`. The workflow only
+cleans up the repository it runs in.
+
+#### Usage example
+
+```yaml
+name: Clean up expired previews
+
+on:
+  schedule:
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: cleanup-previews
+
+jobs:
+  cleanup:
+    uses: lidofinance/actions/.github/workflows/k8s-preview-cleanup.yml@main
+    with:
+      helm_updater_team: <TEAM>  # for example SI
+    secrets: inherit
+```
+
 ## Actions
 
 ### `validate-inputs`

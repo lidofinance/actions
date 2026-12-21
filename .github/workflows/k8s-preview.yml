@@ -1,0 +1,465 @@
+name: Reusable PR preview
+
+on:
+  workflow_call:
+    inputs:
+      action:
+        description: Preview operation (deploy or delete)
+        default: deploy
+        type: string
+      pr_number:
+        description: Pull request number in the caller repository
+        required: true
+        type: string
+      source_branch:
+        description: Optional expected PR head branch for existing callers
+        required: false
+        type: string
+      target:
+        description: Preview target (dev or staging)
+        required: true
+        type: string
+      app:
+        description: App name used in the descriptor and preview hostname
+        required: true
+        type: string
+      harbor_project:
+        description: Harbor project for the preview image
+        required: true
+        type: string
+      image:
+        description: Image name within the Harbor project (defaults to app)
+        type: string
+      dockerfile:
+        description: Dockerfile path relative to the app repository root
+        default: Dockerfile
+        type: string
+      charts_repository:
+        description: Owner and repository where Argo CD reads the descriptors and chart
+        required: true
+        type: string
+      charts_revision:
+        description: Git revision of charts_repository containing the Helm chart
+        default: main
+        type: string
+      chart_path:
+        description: Helm chart path relative to the charts repository root (defaults to app)
+        type: string
+      name_parameter:
+        description: Helm parameter used to give preview resources unique names
+        default: overrides.name
+        type: string
+      additional_name_aliases:
+        description: JSON list of additional Helm aliases that need PR-specific resource names
+        default: "[]"
+        type: string
+      ingress_component:
+        description: Helm dependency alias to expose when multiple components define ingress
+        type: string
+      helm_updater_team:
+        description: >-
+          Upper-case team name (for example SI or DEVOPS) of the GitHub App that writes to the charts
+          repository. Its K8S_HELM_UPDATER_<TEAM>_APP_CLIENT_ID variable and
+          K8S_HELM_UPDATER_<TEAM>_APP_PRIVATE_KEY secret are read from the preview environment.
+        required: true
+        type: string
+    outputs:
+      image_ref:
+        description: Published image pinned to the registry digest
+        value: ${{ jobs.publish.outputs.image_ref }}
+      descriptor:
+        description: Published Argo CD preview descriptor
+        value: ${{ jobs.deploy.outputs.descriptor }}
+
+permissions: {}
+
+# Same Harbor registries as k8s-build-push-harbor.yml; the target picks one.
+env:
+  HARBOR_DEV_REGISTRY: registry.dev.k8s-dev.org
+  HARBOR_STAGE_REGISTRY: registry.staging.k8s-staging.org
+  # Argo CD and k8s-preview-cleanup.yml only read this branch of the charts repository.
+  CHARTS_BRANCH: preview
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: preview-pr-${{ inputs.pr_number }}
+  queue: max
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      source_sha: ${{ steps.request.outputs.source_sha }}
+      image_tag: ${{ steps.request.outputs.image_tag }}
+      descriptor_file: ${{ steps.request.outputs.descriptor_file }}
+      charts_owner: ${{ steps.request.outputs.charts_owner }}
+    steps:
+      - name: Validate preview request and resolve PR head
+        id: request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          TARGET: ${{ inputs.target }}
+          PREVIEW_ACTION: ${{ inputs.action }}
+          APP: ${{ inputs.app }}
+          REGISTRY: ${{ inputs.target == 'staging' && env.HARBOR_STAGE_REGISTRY || env.HARBOR_DEV_REGISTRY }}
+          HARBOR_PROJECT: ${{ inputs.harbor_project }}
+          IMAGE: ${{ inputs.image || inputs.app }}
+          CHARTS_REPOSITORY: ${{ inputs.charts_repository }}
+          NAME_PARAMETER: ${{ inputs.name_parameter }}
+          ADDITIONAL_NAME_ALIASES: ${{ inputs.additional_name_aliases }}
+          INGRESS_COMPONENT: ${{ inputs.ingress_component }}
+          HELM_UPDATER_TEAM: ${{ inputs.helm_updater_team }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ ]] || fail "Enter a valid PR number."
+
+          [[ "$GITHUB_EVENT_NAME" == workflow_dispatch &&
+             ( "$PREVIEW_ACTION" == deploy || "$PREVIEW_ACTION" == delete ) &&
+             ( "$TARGET" == dev || "$TARGET" == staging ) ]] ||
+            fail "Manually run deploy or delete for dev or staging."
+
+          slug='^[a-z0-9]([a-z0-9-]*[a-z0-9])?$'
+          preview_name="$APP-preview-$PR_NUMBER"
+          [[ "$APP" =~ $slug && "${#preview_name}" -le 63 ]] || fail "Invalid preview app name."
+
+          [[ "$CHARTS_REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || fail "Invalid charts destination."
+          [[ "$HELM_UPDATER_TEAM" =~ ^[A-Z][A-Z0-9_]*$ ]] ||
+            fail "helm_updater_team must be an upper-case team name such as SI or DEVOPS."
+
+          if [[ "$PREVIEW_ACTION" == deploy ]]; then
+            image_repository="$REGISTRY/$HARBOR_PROJECT/$IMAGE"
+            registry='[a-z0-9][a-z0-9.-]*(:[0-9]+)?'
+            image_segment='[a-z0-9]+([._-][a-z0-9]+)*'
+            [[ "$image_repository" =~ ^$registry/$image_segment/$image_segment$ ]] ||
+              fail "Invalid Harbor image repository."
+
+            helm_path='^[A-Za-z0-9_-]+(\[[0-9]+\]|\.[A-Za-z0-9_-]+)*$'
+            global_path='^global($|\.|\[)'
+            [[ "$NAME_PARAMETER" =~ $helm_path && ! "$NAME_PARAMETER" =~ $global_path &&
+               "$INGRESS_COMPONENT" =~ ^[A-Za-z0-9_-]*$ ]] || fail "Invalid preview Helm override."
+
+            jq -es --arg primary "$NAME_PARAMETER" --arg app "$APP" --arg pr "$PR_NUMBER" --arg slug "$slug" '
+              length == 1 and (.[0] |
+                type == "array" and all(.[];
+                  type == "string" and test($slug) and . != "global" and . != $app and
+                  (. + ".name") != $primary
+                ) and
+                (map((if startswith($app + "-") then . else $app + "-" + . end)
+                     + "-preview-" + $pr) |
+                  (unique | length) == length and all(.[]; length <= 63))
+              )
+            ' <<< "$ADDITIONAL_NAME_ALIASES" >/dev/null ||
+              fail "Additional Helm aliases must produce distinct, valid preview resource names."
+            echo "image_tag=$image_repository:pr-$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          fi
+
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER")
+          sha=$(jq -r --arg repository "$GITHUB_REPOSITORY" --arg branch "$SOURCE_BRANCH" '
+            select(.head.repo.full_name == $repository and ($branch == "" or .head.ref == $branch))
+            | .head.sha' <<< "$pr")
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] ||
+            fail "Use a PR from this repository. If source_branch is supplied, it must match the PR head."
+          [[ "$PREVIEW_ACTION" != deploy || "$(jq -r '.state' <<< "$pr")" == open ]] ||
+            fail "Only an open PR can be deployed."
+
+          {
+            echo "source_sha=$sha"
+            echo "descriptor_file=$APP-pr-$PR_NUMBER.yaml"
+            echo "charts_owner=${CHARTS_REPOSITORY%%/*}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    if: inputs.action == 'deploy'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      image_id: ${{ steps.build.outputs.image_id }}
+    steps:
+      - name: Checkout the validated PR commit
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Build preview image
+        id: build
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          IMAGE_TAG: ${{ needs.validate.outputs.image_tag }}
+        run: |
+          docker build --file "$DOCKERFILE" --tag "$IMAGE_TAG" .
+          image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG")
+          [[ "$image_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+          docker image save --output "$RUNNER_TEMP/preview-image.tar" "$IMAGE_TAG"
+
+      - name: Transfer the image to the publish job
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: preview-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/preview-image.tar
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    environment: preview
+    permissions:
+      pull-requests: read
+    outputs:
+      image_ref: ${{ steps.push.outputs.image_ref }}
+    steps:
+      - name: Download the built image
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}
+
+      - name: Verify the build and PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          IMAGE_TAG: ${{ needs.validate.outputs.image_tag }}
+          IMAGE_ID: ${{ needs.build.outputs.image_id }}
+        run: |
+          docker image load --input "$RUNNER_TEMP/preview-image.tar"
+          [[ "$(docker image inspect --format '{{.Id}}' "$IMAGE_TAG")" == "$IMAGE_ID" ]]
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq \
+            'select(.state == "open" and .head.repo.full_name == .base.repo.full_name) | .head.sha')
+          if [[ "$head" != "$SOURCE_SHA" ]]; then
+            echo "::error::The PR moved or closed during the build. Request a new preview."
+            exit 1
+          fi
+
+      - name: Log in to dev Harbor
+        if: inputs.target == 'dev'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.HARBOR_DEV_REGISTRY }}
+          username: ${{ vars.REGISTRY_USERNAME }}
+          password: ${{ secrets.HARBOR_DEV_TOKEN }}
+
+      - name: Log in to staging Harbor
+        if: inputs.target == 'staging'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.HARBOR_STAGE_REGISTRY }}
+          username: ${{ vars.REGISTRY_USERNAME }}
+          password: ${{ secrets.HARBOR_STAGE_TOKEN }}
+
+      - name: Push image and record registry digest
+        id: push
+        env:
+          IMAGE_TAG: ${{ needs.validate.outputs.image_tag }}
+        run: |
+          docker image push "$IMAGE_TAG" | tee "$RUNNER_TEMP/preview-push.log"
+          digest=$(awk '$2 == "digest:" { print $3 }' "$RUNNER_TEMP/preview-push.log")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "image_ref=${IMAGE_TAG%:*}@$digest" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    name: Update preview descriptor
+    needs: [validate, publish]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (inputs.action == 'delete' || needs.publish.result == 'success') }}
+    runs-on: ubuntu-24.04
+    environment: preview
+    permissions:
+      pull-requests: write
+    outputs:
+      descriptor: ${{ steps.descriptor.outputs.descriptor }}
+    steps:
+      - name: Render preview descriptor
+        if: inputs.action == 'deploy'
+        id: descriptor
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          APP: ${{ inputs.app }}
+          CHARTS_REPOSITORY: ${{ inputs.charts_repository }}
+          CHARTS_REVISION: ${{ inputs.charts_revision || 'main' }}
+          CHART_PATH: ${{ inputs.chart_path || inputs.app }}
+          NAME_PARAMETER: ${{ inputs.name_parameter }}
+          ADDITIONAL_NAME_ALIASES: ${{ inputs.additional_name_aliases }}
+          INGRESS_COMPONENT: ${{ inputs.ingress_component }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          IMAGE_REF: ${{ needs.publish.outputs.image_ref }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          env = os.environ
+          pr_number = int(env["PR_NUMBER"])
+          fields = {
+              "name": f'{env["APP"]}-preview-{pr_number}',
+              "app": env["APP"],
+              "prNumber": pr_number,
+              "repoURL": f'{env["GITHUB_SERVER_URL"]}/{env["CHARTS_REPOSITORY"]}.git',
+              "revision": env["CHARTS_REVISION"],
+              "chartPath": env["CHART_PATH"],
+              "nameParameter": env["NAME_PARAMETER"],
+              "sourceCommit": env["SOURCE_SHA"],
+              "image": env["IMAGE_REF"],
+              "updated": datetime.now(timezone.utc).strftime("%Y%m%d%H%M"),
+          }
+          additional_aliases = json.loads(env["ADDITIONAL_NAME_ALIASES"])
+          if additional_aliases:
+              fields["additionalNameAliases"] = additional_aliases
+          if env["INGRESS_COMPONENT"]:
+              fields["ingressComponent"] = env["INGRESS_COMPONENT"]
+
+          descriptor = "".join(f"{key}: {json.dumps(value)}\n" for key, value in fields.items())
+          Path(env["RUNNER_TEMP"], "descriptor.yaml").write_text(descriptor, encoding="utf-8")
+          with Path(env["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"descriptor<<PREVIEW_YAML\n{descriptor}PREVIEW_YAML\n")
+          PY
+
+      - name: Check the team's GitHub App settings
+        env:
+          TEAM: ${{ inputs.helm_updater_team }}
+          CLIENT_ID: ${{ vars[format('K8S_HELM_UPDATER_{0}_APP_CLIENT_ID', inputs.helm_updater_team)] }}
+          HAS_PRIVATE_KEY: ${{ secrets[format('K8S_HELM_UPDATER_{0}_APP_PRIVATE_KEY', inputs.helm_updater_team)] != '' }}
+        run: |
+          if [[ ! "$TEAM" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+            echo "::error::helm_updater_team must be an upper-case team name such as SI or DEVOPS."
+            exit 1
+          fi
+          if [[ -z "$CLIENT_ID" || "$HAS_PRIVATE_KEY" != true ]]; then
+            echo "::error::Add the K8S_HELM_UPDATER_${TEAM}_APP_CLIENT_ID variable and the K8S_HELM_UPDATER_${TEAM}_APP_PRIVATE_KEY secret to the preview environment."
+            exit 1
+          fi
+
+      - name: Create charts repository installation token
+        id: charts-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars[format('K8S_HELM_UPDATER_{0}_APP_CLIENT_ID', inputs.helm_updater_team)] }}
+          private-key: ${{ secrets[format('K8S_HELM_UPDATER_{0}_APP_PRIVATE_KEY', inputs.helm_updater_team)] }}
+          owner: ${{ needs.validate.outputs.charts_owner }}
+          repositories: ${{ inputs.charts_repository }}
+          permission-contents: write
+
+      - name: Commit preview change to the team charts branch
+        env:
+          GH_TOKEN: ${{ steps.charts-token.outputs.token }}
+          PR_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          PREVIEW_ACTION: ${{ inputs.action }}
+          APP: ${{ inputs.app }}
+          CHARTS_REPOSITORY: ${{ inputs.charts_repository }}
+          DESCRIPTOR_FILE: ${{ needs.validate.outputs.descriptor_file }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          ref_api="repos/$CHARTS_REPOSITORY/git/ref/heads/$CHARTS_BRANCH"
+          descriptor_path="previews/$TARGET/$DESCRIPTOR_FILE"
+          if [[ "$PREVIEW_ACTION" == deploy ]]; then
+            contents=$(base64 -w0 "$RUNNER_TEMP/descriptor.yaml")
+            changes=$(jq -cn --arg path "$descriptor_path" --arg contents "$contents" \
+              '{additions: [{path: $path, contents: $contents}]}')
+            message="Update $APP preview for PR #$PR_NUMBER"
+          else
+            message="Delete $APP preview descriptor for PR #$PR_NUMBER"
+          fi
+
+          query='mutation($repo: String!, $branch: String!, $base: GitObjectID!,
+                          $changes: FileChanges!, $message: String!) {
+            createCommitOnBranch(input: {
+              branch: { repositoryNameWithOwner: $repo, branchName: $branch }
+              expectedHeadOid: $base
+              message: { headline: $message }
+              fileChanges: $changes
+            }) { commit { url } }
+          }'
+
+          # Compare the branch head on each write so other previews can update it safely.
+          for attempt in 1 2 3 4; do
+            base=$(gh api "$ref_api" --jq '.object.sha')
+            if [[ "$PREVIEW_ACTION" == deploy ]]; then
+              head=$(GH_TOKEN="$PR_TOKEN" gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq \
+                'select(.state == "open" and .head.repo.full_name == .base.repo.full_name) | .head.sha')
+              if [[ "$head" != "$SOURCE_SHA" ]]; then
+                echo "::error::The PR moved or closed before the descriptor could be committed."
+                exit 1
+              fi
+            else
+              object_type=$(gh api graphql -f query='
+                query($owner: String!, $repo: String!, $expression: String!) {
+                  repository(owner: $owner, name: $repo) {
+                    object(expression: $expression) { __typename }
+                  }
+                }' -f owner="${CHARTS_REPOSITORY%%/*}" -f repo="${CHARTS_REPOSITORY#*/}" \
+                -f expression="$base:$descriptor_path" \
+                --jq '.data.repository | if . == null then error("Charts repository unavailable") else .object.__typename // "missing" end')
+              case "$object_type" in
+                missing)
+                  echo "No preview descriptor found for $TARGET." >> "$GITHUB_STEP_SUMMARY"
+                  exit 0
+                  ;;
+                Blob)
+                  changes=$(jq -cn --arg path "$descriptor_path" '{deletions: [{path: $path}]}')
+                  ;;
+                *)
+                  echo "::error::Preview descriptor $descriptor_path does not point to a file."
+                  exit 1
+                  ;;
+              esac
+            fi
+
+            if commit=$(jq -cn --arg query "$query" --arg repo "$CHARTS_REPOSITORY" \
+              --arg branch "$CHARTS_BRANCH" --arg base "$base" --arg message "$message" \
+              --argjson changes "$changes" '{query: $query, variables: {$repo, $branch, $base, $changes, $message}}' |
+              gh api graphql --method POST --input - --jq '.data.createCommitOnBranch.commit.url') &&
+              [[ -n "$commit" ]]; then
+              if [[ "$PREVIEW_ACTION" == deploy ]]; then
+                {
+                  printf '### [%s](%s)\n\n```yaml\n' "$descriptor_path" "$commit"
+                  cat "$RUNNER_TEMP/descriptor.yaml"
+                  printf '```\n'
+                } >> "$GITHUB_STEP_SUMMARY"
+              else
+                printf 'Deleted %s in [the charts commit](%s).\n' "$descriptor_path" "$commit" >> "$GITHUB_STEP_SUMMARY"
+              fi
+              exit 0
+            fi
+
+            if [[ "$attempt" == 4 || "$(gh api "$ref_api" --jq '.object.sha')" == "$base" ]]; then
+              exit 1
+            fi
+            sleep "$attempt"
+          done
+
+      - name: Comment on the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          APP: ${{ inputs.app }}
+          TARGET: ${{ inputs.target }}
+          PREVIEW_ACTION: ${{ inputs.action }}
+        run: |
+          if [[ "$PREVIEW_ACTION" == deploy ]]; then
+            body="Preview stand deployed - https://$APP-$PR_NUMBER.$TARGET.branch-preview.org/"
+          else
+            body="Preview stand deleted"
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" --silent
