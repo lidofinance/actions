@@ -427,7 +427,7 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_expressions_are_not_interpolated_inside_shell(self) -> None:
         blocks = run_blocks(self.workflow)
-        self.assertEqual(len(blocks), 3)
+        self.assertEqual(len(blocks), 4)
         for block in blocks:
             self.assertNotIn("${{", block)
 
