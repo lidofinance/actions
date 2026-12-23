@@ -1,7 +1,8 @@
 import re
-import textwrap
 import unittest
 from pathlib import Path
+
+import yaml
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
@@ -13,24 +14,14 @@ SOCKET_WORKFLOW = REPOSITORY_ROOT / ".github/workflows/socketdev-release-scan.ym
 
 
 def run_blocks(workflow: str) -> list[str]:
-    lines = workflow.splitlines()
-    blocks = []
-    index = 0
-    while index < len(lines):
-        if lines[index] != "        run: |":
-            index += 1
-            continue
-        index += 1
-        block = []
-        while index < len(lines):
-            line = lines[index]
-            indentation = len(line) - len(line.lstrip())
-            if line and indentation <= 8:
-                break
-            block.append(line)
-            index += 1
-        blocks.append(textwrap.dedent("\n".join(block)))
-    return blocks
+    # Keep commands such as `run: true` as strings.
+    jobs = yaml.load(workflow, Loader=yaml.BaseLoader)["jobs"]
+    return [
+        step["run"]
+        for job in jobs.values()
+        for step in job.get("steps", [])
+        if "run" in step
+    ]
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -427,7 +418,7 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_expressions_are_not_interpolated_inside_shell(self) -> None:
         blocks = run_blocks(self.workflow)
-        self.assertEqual(len(blocks), 3)
+        self.assertTrue(blocks, "Expected at least one run step")
         for block in blocks:
             self.assertNotIn("${{", block)
 

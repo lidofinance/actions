@@ -283,6 +283,13 @@ jobs:
           # cache-from: type=gha,scope=${{ github.repository_id }}-${{ inputs.target }}-${{ inputs.harbor_project }}-${{ inputs.image }}
           # cache-to: type=gha,mode=max,scope=${{ github.repository_id }}-${{ inputs.target }}-${{ inputs.harbor_project }}-${{ inputs.image }}
 
+      - name: Free BuildKit cache before Trivy scan
+        shell: bash
+        env:
+          BUILDER_NAME: ${{ steps.buildx.outputs.name }}
+        run: |
+          docker buildx prune --builder "${BUILDER_NAME:?Missing Buildx builder name}" --all --force
+
       - name: Create Lido VEX repository token
         id: vex-token
         continue-on-error: ${{ inputs.target == 'dev' }}
