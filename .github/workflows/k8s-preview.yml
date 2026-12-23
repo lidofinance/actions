@@ -52,13 +52,16 @@ on:
       ingress_component:
         description: Helm dependency alias to expose when multiple components define ingress
         type: string
-      helm_updater_team:
-        description: >-
-          Upper-case team name (for example SI or DEVOPS) of the GitHub App that writes to the charts
-          repository. Its K8S_HELM_UPDATER_<TEAM>_APP_CLIENT_ID variable and
-          K8S_HELM_UPDATER_<TEAM>_APP_PRIVATE_KEY secret are read from the preview environment.
-        required: true
-        type: string
+    secrets:
+      HARBOR_DEV_TOKEN:
+        description: Dev Harbor robot token; the preview environment secret of the same name is used
+        required: false
+      HARBOR_STAGE_TOKEN:
+        description: Staging Harbor robot token; the preview environment secret of the same name is used
+        required: false
+      K8S_HELM_UPDATER_APP_PRIVATE_KEY:
+        description: GitHub App private key; the preview environment secret of the same name is used
+        required: false
     outputs:
       image_ref:
         description: Published image pinned to the registry digest
@@ -110,7 +113,6 @@ jobs:
           NAME_PARAMETER: ${{ inputs.name_parameter }}
           ADDITIONAL_NAME_ALIASES: ${{ inputs.additional_name_aliases }}
           INGRESS_COMPONENT: ${{ inputs.ingress_component }}
-          HELM_UPDATER_TEAM: ${{ inputs.helm_updater_team }}
         run: |
           fail() {
             echo "::error::$1"
@@ -129,8 +131,6 @@ jobs:
           [[ "$APP" =~ $slug && "${#preview_name}" -le 63 ]] || fail "Invalid preview app name."
 
           [[ "$CHARTS_REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || fail "Invalid charts destination."
-          [[ "$HELM_UPDATER_TEAM" =~ ^[A-Z][A-Z0-9_]*$ ]] ||
-            fail "helm_updater_team must be an upper-case team name such as SI or DEVOPS."
 
           if [[ "$PREVIEW_ACTION" == deploy ]]; then
             image_repository="$REGISTRY/$HARBOR_PROJECT/$IMAGE"
@@ -327,15 +327,13 @@ jobs:
               output.write(f"descriptor<<PREVIEW_YAML\n{descriptor}PREVIEW_YAML\n")
           PY
 
-      # validate has already checked the team name format.
-      - name: Check the team's GitHub App settings
+      - name: Check the GitHub App settings
         env:
-          TEAM: ${{ inputs.helm_updater_team }}
-          CLIENT_ID: ${{ vars[format('K8S_HELM_UPDATER_{0}_APP_CLIENT_ID', inputs.helm_updater_team)] }}
-          HAS_PRIVATE_KEY: ${{ secrets[format('K8S_HELM_UPDATER_{0}_APP_PRIVATE_KEY', inputs.helm_updater_team)] != '' }}
+          CLIENT_ID: ${{ vars.K8S_HELM_UPDATER_APP_CLIENT_ID }}
+          HAS_PRIVATE_KEY: ${{ secrets.K8S_HELM_UPDATER_APP_PRIVATE_KEY != '' }}
         run: |
           if [[ -z "$CLIENT_ID" || "$HAS_PRIVATE_KEY" != true ]]; then
-            echo "::error::Add the K8S_HELM_UPDATER_${TEAM}_APP_CLIENT_ID variable and the K8S_HELM_UPDATER_${TEAM}_APP_PRIVATE_KEY secret to the preview environment."
+            echo "::error::Add the K8S_HELM_UPDATER_APP_CLIENT_ID variable and the K8S_HELM_UPDATER_APP_PRIVATE_KEY secret to the preview environment."
             exit 1
           fi
 
@@ -343,8 +341,8 @@ jobs:
         id: charts-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
-          client-id: ${{ vars[format('K8S_HELM_UPDATER_{0}_APP_CLIENT_ID', inputs.helm_updater_team)] }}
-          private-key: ${{ secrets[format('K8S_HELM_UPDATER_{0}_APP_PRIVATE_KEY', inputs.helm_updater_team)] }}
+          client-id: ${{ vars.K8S_HELM_UPDATER_APP_CLIENT_ID }}
+          private-key: ${{ secrets.K8S_HELM_UPDATER_APP_PRIVATE_KEY }}
           owner: ${{ needs.validate.outputs.charts_owner }}
           repositories: ${{ inputs.charts_repository }}
           permission-contents: write

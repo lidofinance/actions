@@ -728,14 +728,14 @@ Descriptors that have not been updated for 72 hours are removed by
 | `name_parameter` | no | Helm value that sets the resource name of the main component | `overrides.name` |
 | `additional_name_aliases` | no | JSON list of other dependency aliases that also need unique resource names | `[]` |
 | `ingress_component` | no | Dependency alias to expose when more than one component defines an ingress | `""` |
-| `helm_updater_team` | yes | Upper-case team name of the GitHub App that writes to `charts_repository`, for example `SI` | - |
 
-The caller passes secrets with `secrets: inherit`, as for
-`k8s-build-push-harbor.yml`. The workflow reads the Harbor tokens and the
-GitHub App key from the `preview` environment by fixed names (see
-[Required configuration](#required-configuration)). A caller that lists
-secrets one by one instead would hide the environment secrets from the
-workflow.
+The caller passes `HARBOR_DEV_TOKEN`, `HARBOR_STAGE_TOKEN` and
+`K8S_HELM_UPDATER_APP_PRIVATE_KEY` by name, as in the example below. The
+values come from the `preview` environment (see
+[Required configuration](#required-configuration)): a caller job cannot read
+Environment secrets, so it usually passes empty values, and the environment
+secret of the same name replaces them in the workflow. The workflow only sees
+the secrets it declares.
 
 `name_parameter` must point at the `name` value of the chart's dependency
 alias. Charts built from `k8s-helm-charts-template` with the `overrides` alias
@@ -767,13 +767,12 @@ In the **application repository**, create a GitHub Environment named
 | Variable | `REGISTRY_USERNAME` | Harbor robot account name |
 | Secret | `HARBOR_DEV_TOKEN` | Harbor robot token for `dev` |
 | Secret | `HARBOR_STAGE_TOKEN` | Harbor robot token for `staging` |
-| Variable | `K8S_HELM_UPDATER_<TEAM>_APP_CLIENT_ID` | Client ID of the team's GitHub App that writes to the charts repository |
-| Secret | `K8S_HELM_UPDATER_<TEAM>_APP_PRIVATE_KEY` | Private key of that GitHub App |
+| Variable | `K8S_HELM_UPDATER_APP_CLIENT_ID` | Client ID of the team's GitHub App that writes to the charts repository |
+| Secret | `K8S_HELM_UPDATER_APP_PRIVATE_KEY` | Private key of that GitHub App |
 
-Each team has its own GitHub App. `<TEAM>` is the value of
-`helm_updater_team`: with `helm_updater_team: SI`, the workflow reads
-`K8S_HELM_UPDATER_SI_APP_CLIENT_ID` and `K8S_HELM_UPDATER_SI_APP_PRIVATE_KEY`
-from the `preview` environment. The caller does not pass them.
+Each team has its own GitHub App. The names are the same for every team;
+each repository's `preview` environment holds its own team's App. The caller
+does not pass them.
 
 **Request the GitHub App through your DevOps Liaisons.** DevOps/SecOps creates the team's App, gives it `Contents: write`, installs
 it on the team's charts repository and shares its client ID and private key
@@ -826,9 +825,12 @@ jobs:
       contents: read
       pull-requests: write
     uses: lidofinance/actions/.github/workflows/k8s-preview.yml@main
-    secrets: inherit
+    # The values come from the preview environment; see Required configuration.
+    secrets:
+      HARBOR_DEV_TOKEN: ${{ secrets.HARBOR_DEV_TOKEN }}
+      HARBOR_STAGE_TOKEN: ${{ secrets.HARBOR_STAGE_TOKEN }}
+      K8S_HELM_UPDATER_APP_PRIVATE_KEY: ${{ secrets.K8S_HELM_UPDATER_APP_PRIVATE_KEY }}
     with:
-      helm_updater_team: <TEAM>  # for example SI
       action: ${{ inputs.action }}
       pr_number: ${{ inputs.pr_number }}
       target: ${{ inputs.preview_env }}
@@ -868,10 +870,11 @@ overwriting that change.
 
 #### Required configuration
 
-The workflow has one required input, `helm_updater_team`, as in
-`k8s-preview.yml`, and the caller passes `secrets: inherit`. In the charts repository, create a GitHub Environment named
-`preview` with the `K8S_HELM_UPDATER_<TEAM>_APP_CLIENT_ID` variable and the
-`K8S_HELM_UPDATER_<TEAM>_APP_PRIVATE_KEY` secret. Use the same team GitHub
+The workflow has no inputs. The caller passes `K8S_HELM_UPDATER_APP_PRIVATE_KEY`
+by name, as for `k8s-preview.yml`. In the
+charts repository, create a GitHub Environment named `preview` with the
+`K8S_HELM_UPDATER_APP_CLIENT_ID` variable and the
+`K8S_HELM_UPDATER_APP_PRIVATE_KEY` secret. Use the same team GitHub
 App as for `k8s-preview.yml`, requested through the DevOps Liaisons. The
 workflow only cleans up the repository it runs in.
 
@@ -893,9 +896,9 @@ concurrency: cleanup-previews
 jobs:
   cleanup:
     uses: lidofinance/actions/.github/workflows/k8s-preview-cleanup.yml@main
-    with:
-      helm_updater_team: <TEAM>  # for example SI
-    secrets: inherit
+    # The value comes from the preview environment.
+    secrets:
+      K8S_HELM_UPDATER_APP_PRIVATE_KEY: ${{ secrets.K8S_HELM_UPDATER_APP_PRIVATE_KEY }}
 ```
 
 ## Actions
