@@ -1,0 +1,3 @@
+# Workflow tests only. CPython 3.13 on Linux x86_64.
+PyYAML==6.0.5 \
+    --hash=sha256:7ff4001d34d9ff63ad938638843db68848258d6c7f5d3590b2fd95ace847002e

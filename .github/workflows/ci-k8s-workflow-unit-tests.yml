@@ -37,6 +37,11 @@ jobs:
         with:
           python-version: "3.13.15"
 
+      - name: Install workflow test dependencies
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: \
+            -r .github/actions/k8s-harbor-helper/tests/requirements.lock
+
       - name: Run unit tests
         shell: bash
         env:
