@@ -39,6 +39,8 @@ class Subkey:
     created: int | None
     expires: int | None
     capabilities: str
+    bits: int | None = None
+    curve: str = ""
 
     @property
     def can_sign(self) -> bool:
@@ -61,6 +63,8 @@ class PrimaryKey:
     created: int | None
     expires: int | None
     capabilities: str
+    bits: int | None = None
+    curve: str = ""
     uids: set[str] = field(default_factory=set)
     revoked_uids: set[str] = field(default_factory=set)
     subkeys: list[Subkey] = field(default_factory=list)
@@ -104,7 +108,8 @@ def parse_gpg_key_listing(source: Path, output: str) -> list[PrimaryKey]:
         current = None
 
     for line in output.splitlines():
-        fields = (line.split(":") + [""] * 12)[:12]
+        # Field 17 (index 16) holds the curve name of ECC keys.
+        fields = (line.split(":") + [""] * 17)[:17]
         record = fields[0]
         if record in {"sec", "ssb"}:
             raise VerificationError(f"{source}: must not contain private key material")
@@ -117,6 +122,8 @@ def parse_gpg_key_listing(source: Path, output: str) -> list[PrimaryKey]:
                 created=int(fields[5] or 0) or None,
                 expires=int(fields[6] or 0) or None,
                 capabilities=fields[11],
+                bits=int(fields[2] or 0) or None,
+                curve=fields[16].lower(),
             )
             pending = current
         elif record == "sub":
@@ -129,6 +136,8 @@ def parse_gpg_key_listing(source: Path, output: str) -> list[PrimaryKey]:
                 created=int(fields[5] or 0) or None,
                 expires=int(fields[6] or 0) or None,
                 capabilities=fields[11],
+                bits=int(fields[2] or 0) or None,
+                curve=fields[16].lower(),
             )
             current.subkeys.append(subkey)
             pending = subkey

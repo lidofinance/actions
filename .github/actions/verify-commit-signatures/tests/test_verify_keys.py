@@ -242,7 +242,7 @@ class VerifyKeysTest(unittest.TestCase):
         now = 10_000_000
         old = self.build_key("E" * 40, {"Eve <eve@lido.fi>"}, self.build_signing_subkey("F" * 40, 1, now - 1))
         new = self.build_key("E" * 40, {"Eve <eve@lido.fi>"}, self.build_signing_subkey("F" * 40, 1, now - 1))
-        new.algorithm = 1  # updated export, still without an active signing subkey
+        new.capabilities = "cs"  # updated export, still without an active signing subkey
         before = {"secops/eve": policy.ContributorKeyFile("secops/eve", {old.fingerprint: old}, set(old.uids), [])}
         after = {"secops/eve": policy.ContributorKeyFile("secops/eve", {new.fingerprint: new}, set(new.uids), [])}
         self.assertEqual(self.errors(policy.collect_policy_findings(before, after, now)), [])
@@ -306,6 +306,61 @@ class VerifyKeysTest(unittest.TestCase):
         errors = self.errors(policy.collect_policy_findings({"devops/azmy": entry}, {"devops/azmy": entry}, now))
         self.assertFalse([error for error in errors if "addresses" in error], errors)
 
+    def test_accepted_algorithms(self) -> None:
+        """Accept EdDSA, RSA with at least 2048 bits, and ECDSA on NIST curves."""
+        for algorithm, bits, curve in [
+            (22, 255, "ed25519"),
+            (1, 2048, ""),
+            (1, 4096, ""),
+            (3, 3072, ""),
+            (19, 256, "nistp256"),
+            (19, 384, "nistp384"),
+            (19, 521, "nistp521"),
+        ]:
+            with self.subTest(algorithm=algorithm, bits=bits, curve=curve):
+                key = gpg.Subkey("B" * 40, algorithm, "u", 1, None, "s", bits=bits, curve=curve)
+                self.assertIsNone(policy.algorithm_problem(key))
+
+    def test_rejected_algorithms(self) -> None:
+        """Reject weak RSA, non-NIST ECDSA curves, and other algorithms."""
+        for algorithm, bits, curve, problem in [
+            (1, 1024, "", "RSA with 1024 bits"),
+            (1, None, "", "RSA with unknown bits"),
+            (19, 256, "brainpoolp256r1", "ECDSA on curve brainpoolp256r1"),
+            (19, 256, "secp256k1", "ECDSA on curve secp256k1"),
+            (17, 3072, "", "algorithm 17"),
+        ]:
+            with self.subTest(algorithm=algorithm, curve=curve):
+                key = gpg.Subkey("B" * 40, algorithm, "u", 1, None, "s", bits=bits, curve=curve)
+                self.assertEqual(policy.algorithm_problem(key), problem)
+
+    def test_new_key_with_rejected_algorithm_blocks(self) -> None:
+        """Block a pull request that adds a signing subkey with an unaccepted algorithm."""
+        now = 10_000_000
+        weak = self.build_signing_subkey("B" * 40, now, now + 200 * 24 * 60 * 60)
+        weak.algorithm, weak.bits = 1, 1024
+        good = self.build_signing_subkey("C" * 40, now, now + 200 * 24 * 60 * 60)
+        key = self.build_key("E" * 40, {"Eve <eve@lido.fi>"}, weak, good)
+        after = {"secops/eve": policy.ContributorKeyFile("secops/eve", {key.fingerprint: key}, set(key.uids), [weak, good])}
+        self.assertIn(
+            "secops/eve: signing subkey " + "B" * 40 + " uses RSA with 1024 bits; accepted: "
+            "EdDSA, RSA with at least 2048 bits, or ECDSA on NIST P-256/P-384/P-521",
+            self.errors(policy.collect_policy_findings({}, after, now)),
+        )
+
+    def test_gpg_listing_records_bits_and_curve(self) -> None:
+        """Read key size and ECC curve name from GnuPG's colon listing."""
+        listing = (
+            "pub:u:384:19:1234:1:::u:::cESCA:::::nistp384:::0:\n"
+            f"fpr:::::::::{'A' * 40}:\n"
+            "uid:u::::1::hash::Alice <alice@lido.fi>::::::::::0:\n"
+            "sub:u:4096:1:5678:2:31536002:::::s::::::23:\n"
+            f"fpr:::::::::{'B' * 40}:\n"
+        )
+        key = gpg.parse_gpg_key_listing(Path("alice.asc"), listing)[0]
+        self.assertEqual((key.algorithm, key.bits, key.curve), (19, 384, "nistp384"))
+        self.assertEqual((key.subkeys[0].algorithm, key.subkeys[0].bits, key.subkeys[0].curve), (1, 4096, ""))
+
     def test_gpg_listing_records_revoked_uids(self) -> None:
         """Remember which UIDs GnuPG marks as revoked."""
         listing = (
@@ -317,34 +372,6 @@ class VerifyKeysTest(unittest.TestCase):
         key = gpg.parse_gpg_key_listing(Path("alice.asc"), listing)[0]
         self.assertEqual(key.uids, {"Alice <alice@lido.fi>", "Alice <alice@gmail.com>"})
         self.assertEqual(key.revoked_uids, {"Alice <alice@gmail.com>"})
-
-    def test_base_keys_are_read_from_the_old_layout(self) -> None:
-        """Find keys added earlier when the base commit predates trusted-gpg-keys/teams/."""
-        with tempfile.TemporaryDirectory() as temporary:
-            repository = Path(temporary) / "repo"
-            old_root = repository / "trusted-gpg-keys"
-            (old_root / "secops").mkdir(parents=True)
-            (old_root / "secops" / "eve.asc").write_text("old layout key\n", encoding="utf-8")
-            (old_root / ".gitkeep").write_text("", encoding="utf-8")
-            git = ["git", "-C", str(repository), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-            subprocess.run(["git", "init", "-q", str(repository)], check=True)
-            subprocess.run([*git, "add", "."], check=True)
-            subprocess.run([*git, "-c", "commit.gpgsign=false", "commit", "-qm", "old layout"], check=True)
-            base = subprocess.run([*git, "rev-parse", "HEAD"], check=True, text=True, stdout=subprocess.PIPE).stdout.strip()
-            (old_root / "teams").mkdir()
-
-            destination = Path(temporary) / "base"
-            previous = Path.cwd()
-            os.chdir(repository)
-            try:
-                found = policy.materialize_base_key_root(base, old_root / "teams", destination)
-            finally:
-                os.chdir(previous)
-            self.assertTrue(found)
-            self.assertEqual(
-                sorted(path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file()),
-                ["secops/eve.asc"],
-            )
 
     def build_long_lived_rotation(self, now: int) -> tuple[gpg.PrimaryKey, list[gpg.Subkey]]:
         """Build a key with three signing subkeys valid beyond the rotation window."""

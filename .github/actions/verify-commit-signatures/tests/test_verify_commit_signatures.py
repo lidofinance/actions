@@ -200,6 +200,17 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         result = self.run_verifier()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_verified_commit_shows_commit_key_and_key_file(self) -> None:
+        """Log each verified commit as its hash, primary-key fingerprint, and key file only."""
+        commit = self.create_commit("Trusted change", change="trusted\n")
+        result = self.run_verifier()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            f"\n{commit}  {self.trusted_fingerprint}  trusted-gpg-keys/teams/webexp/trusted.asc\n",
+            result.stdout,
+        )
+        self.assertNotIn("@", result.stdout)
+
     def test_unknown_signer_is_rejected(self) -> None:
         """Reject a PR commit signed by a key outside the allowed group."""
         self.create_commit("Unknown change", signer=self.unknown_fingerprint, change="unknown\n")
@@ -215,8 +226,13 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         self.run_fixture_git(
             "merge", "--no-ff", f"-S{self.github_fingerprint}", "-qm", "GitHub merge", "feature"
         )
+        merge = self.run_fixture_git("rev-parse", "HEAD").stdout.strip()
         result = self.run_verifier()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            f"\n{merge}  {self.github_fingerprint}  trusted-gpg-keys/github/github-web-flow.asc\n",
+            result.stdout,
+        )
 
     def test_github_signed_single_parent_commit_is_rejected(self) -> None:
         """Do not authorize meaningful web-flow commits with the GitHub key."""

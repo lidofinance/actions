@@ -19,7 +19,13 @@ from src.gpg import (
 from src.paths import TEAM_KEYS_DIRECTORY
 
 
+# Accepted public-key algorithms (OpenPGP algorithm IDs, as GnuPG lists them).
+RSA_ALGORITHMS = {1, 3}  # RSA, RSA sign-only
+ECDSA_ALGORITHM = 19
 EDDSA_ALGORITHM = 22
+MIN_RSA_BITS = 2048
+NIST_CURVES = {"nistp256", "nistp384", "nistp521"}
+ACCEPTED_ALGORITHMS = "EdDSA, RSA with at least 2048 bits, or ECDSA on NIST P-256/P-384/P-521"
 MAX_SIGNING_SUBKEY_LIFETIME_YEARS = 5
 MAX_SIGNING_SUBKEY_LIFETIME_SECONDS = MAX_SIGNING_SUBKEY_LIFETIME_YEARS * 366 * 24 * 60 * 60
 ROTATION_WINDOW_SECONDS = 30 * 24 * 60 * 60
@@ -66,6 +72,21 @@ def index_signing_subkeys(entry: ContributorKeyFile) -> dict[str, Subkey]:
 def active_signing_subkeys(entry: ContributorKeyFile) -> list[Subkey]:
     """Return active subkeys that can sign."""
     return [subkey for subkey in entry.active_subkeys if subkey.can_sign]
+
+
+def algorithm_problem(key: PrimaryKey | Subkey) -> str | None:
+    """Describe why a key's algorithm is not accepted, or return None if it is."""
+    if key.algorithm == EDDSA_ALGORITHM:
+        return None
+    if key.algorithm in RSA_ALGORITHMS:
+        if key.bits is not None and key.bits >= MIN_RSA_BITS:
+            return None
+        return f"RSA with {key.bits or 'unknown'} bits"
+    if key.algorithm == ECDSA_ALGORITHM:
+        if key.curve in NIST_CURVES:
+            return None
+        return f"ECDSA on curve {key.curve or 'unknown'}"
+    return f"algorithm {key.algorithm or 'unknown'}"
 
 
 def uid_email(uid: str) -> str | None:
@@ -254,22 +275,17 @@ def check_current_key_file(
                 "the GPG signing guide recommends exactly two",
             )
         )
-    for primary in entry.keys.values():
-        if primary.algorithm != EDDSA_ALGORITHM:
+    for kind, key in [
+        *(("primary key", primary) for primary in entry.keys.values()),
+        *(("signing subkey", subkey) for subkey in active),
+    ]:
+        problem = algorithm_problem(key)
+        if problem is not None:
             findings.append(
                 Finding(
-                    "warning",
-                    f"{entry.identity}: primary key {primary.fingerprint} does not use EdDSA "
-                    f"(algorithm {primary.algorithm or 'unknown'})",
-                )
-            )
-    for subkey in active:
-        if subkey.algorithm != EDDSA_ALGORITHM:
-            findings.append(
-                Finding(
-                    "warning",
-                    f"{entry.identity}: signing subkey {subkey.fingerprint} does not use EdDSA "
-                    f"(algorithm {subkey.algorithm or 'unknown'})",
+                    "error",
+                    f"{entry.identity}: {kind} {key.fingerprint} uses {problem}; "
+                    f"accepted: {ACCEPTED_ALGORITHMS}",
                 )
             )
     return findings
@@ -436,21 +452,6 @@ def materialize_base_key_root(
     files = run_command(
         "git", "ls-tree", "-r", "--name-only", base_sha, "--", relative_root
     ).stdout.splitlines()
-    if not files and current_root.name == "teams":
-        # Transitional: before the teams/ layout, team directories sat directly
-        # in trusted-gpg-keys/. Read them from there so the first pull request
-        # with the new layout still knows which keys were added earlier.
-        # Remove once the teams/ layout is on the default branch.
-        relative_root = Path(relative_root).parent.as_posix()
-        files = [
-            source
-            for source in run_command(
-                "git", "ls-tree", "-r", "--name-only", base_sha, "--", relative_root
-            ).stdout.splitlines()
-            if source.endswith(".asc")
-            and len(Path(source).relative_to(relative_root).parts) == 2
-            and Path(source).relative_to(relative_root).parts[0] != "github"
-        ]
     for source in files:
         target = destination / Path(source).relative_to(relative_root)
         target.parent.mkdir(parents=True, exist_ok=True)
