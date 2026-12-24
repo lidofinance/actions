@@ -1,0 +1,48 @@
+name: Test commit-signature verification
+
+on:
+  pull_request:
+    paths:
+      - ".github/actions/verify-commit-signatures/**"
+      - ".github/workflows/ci-verify-commit-signatures-unit-tests.yml"
+      - ".github/workflows/verify_commit_signatures.yml"
+      - ".github/workflows/verify_keys.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/actions/verify-commit-signatures/**"
+      - ".github/workflows/ci-verify-commit-signatures-unit-tests.yml"
+      - ".github/workflows/verify_commit_signatures.yml"
+      - ".github/workflows/verify_keys.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test commit-signature verification
+    # Same runner image and system python3 as the action itself uses.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      # The end-to-end tests are skipped when git or gpg is missing; fail instead.
+      - name: Check required tools
+        run: |
+          python3 --version
+          git --version
+          gpg --version
+
+      - name: Run unit tests
+        shell: bash
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: .github/actions/verify-commit-signatures
+        run: python3 -m unittest discover --start-directory .github/actions/verify-commit-signatures/tests --pattern 'test_*.py' --verbose

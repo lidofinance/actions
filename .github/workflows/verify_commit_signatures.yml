@@ -2,18 +2,25 @@ name: Verify commit signatures
 
 on:
   pull_request:
+  # Merge queues are not supported. Trigger anyway so that a required check
+  # fails at once instead of leaving the merge queue waiting for it.
+  merge_group:
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    # TODO: Remove this exemption after lidofinance/actions is added to config.py.
-    if: github.repository != 'lidofinance/actions'
     name: Verify commit signatures
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - name: Reject merge queue
+        if: github.event_name == 'merge_group'
+        run: |
+          echo "::error::Verify commit signatures does not support merge queues (merge_group events); merge without the merge queue."
+          exit 1
+
       - name: Checkout pull request head
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

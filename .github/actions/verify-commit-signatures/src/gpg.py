@@ -62,6 +62,7 @@ class PrimaryKey:
     expires: int | None
     capabilities: str
     uids: set[str] = field(default_factory=set)
+    revoked_uids: set[str] = field(default_factory=set)
     subkeys: list[Subkey] = field(default_factory=list)
 
     @property
@@ -135,7 +136,10 @@ def parse_gpg_key_listing(source: Path, output: str) -> list[PrimaryKey]:
             pending.fingerprint = fields[9].upper()
             pending = None
         elif record == "uid" and current is not None:
-            current.uids.add(unescape_gpg_colon_field(fields[9]))
+            uid = unescape_gpg_colon_field(fields[9])
+            current.uids.add(uid)
+            if fields[1].lower() == "r":
+                current.revoked_uids.add(uid)
 
     finalize_current_primary_key()
     if not keys:
@@ -148,7 +152,9 @@ def find_public_key_files(key_root: Path) -> list[Path]:
     files = sorted(source for source in key_root.rglob("*.asc") if source.is_file())
     for source in files:
         if len(source.relative_to(key_root).parts) != 2:
-            raise VerificationError(f"{source}: public keys must be stored as <signer-group>/<member>.asc")
+            raise VerificationError(
+                f"{source}: public keys must be stored as teams/<signer-group>/<member>.asc"
+            )
     if not files:
         raise VerificationError(f"{key_root}: contains no ASCII-armored public keys")
     return files

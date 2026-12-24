@@ -5,28 +5,118 @@ on:
     paths:
       - .github/actions/verify-commit-signatures/**
       - .github/workflows/verify_keys.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   verify:
+    if: github.event_name == 'pull_request'
     name: Verify keys
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Checkout trusted verifier from base
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: verifier
+          persist-credentials: false
+
       - name: Checkout pull request head
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Detect base checker
+        id: base
+        run: |
+          # The base commit runs the checker unless it predates the teams/ key
+          # layout and the KEY_ROOT input (only the pull request that adds them).
+          if [ -f verifier/.github/actions/verify-commit-signatures/src/paths.py ]; then
+            echo "layout=teams" >> "$GITHUB_OUTPUT"
+          else
+            echo "layout=legacy" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Verify keys
-        continue-on-error: true
+        if: steps.base.outputs.layout == 'teams'
+        working-directory: candidate
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          KEY_ROOT: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
+          REPORT: ${{ runner.temp }}/verify_keys.md
+        run: |
+          set -o pipefail
+          python3 ../verifier/.github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
+
+      # Bootstrap for the pull request that introduces the teams/ layout. Remove
+      # both bootstrap steps once that layout is on the default branch.
+      - name: Verify keys with the base checker (bootstrap)
+        if: steps.base.outputs.layout == 'legacy'
+        working-directory: verifier
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CANDIDATE_KEYS: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
+          REPORT: ${{ runner.temp }}/verify_keys.md
+        run: |
+          set -o pipefail
+          # The base checker only reads trusted-gpg-keys/<team>/ next to itself:
+          # replace its team directories with the candidate's.
+          legacy_root=.github/actions/verify-commit-signatures/trusted-gpg-keys
+          find "$legacy_root" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          cp -R -- "$CANDIDATE_KEYS"/. "$legacy_root"/
+          python3 .github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
+
+      - name: Verify candidate key policy (bootstrap)
+        if: steps.base.outputs.layout == 'legacy'
+        working-directory: candidate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          KEY_ROOT: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
+          REPORT: ${{ runner.temp }}/verify_keys.md
+        run: |
+          set -o pipefail
+          # The base checker predates the current rules; also apply them.
+          # This runs the pull request's own checker, so it can only add failures.
+          printf '\n' >> "$REPORT"
+          python3 .github/actions/verify-commit-signatures/verify_keys.py \
+            | sed '1s/^## Verify keys$/## Verify keys: candidate key policy/' \
+            | tee -a "$REPORT"
+
+      - name: Publish job summary
+        if: always()
+        env:
+          REPORT: ${{ runner.temp }}/verify_keys.md
+        run: |
+          if [ -f "$REPORT" ]; then
+            cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '## Verify keys' >> "$GITHUB_STEP_SUMMARY"
+            echo '' >> "$GITHUB_STEP_SUMMARY"
+            echo 'The checker terminated before producing a report.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  audit:
+    if: github.event_name == 'workflow_dispatch'
+    name: Audit current keys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Verify current keys
+        env:
+          BASE_SHA: ${{ github.sha }}
+          # Fail on every current key problem, including ones that only warn in pull requests.
+          KEY_POLICY_MODE: audit
           REPORT: ${{ runner.temp }}/verify_keys.md
         run: |
           set -o pipefail
@@ -43,22 +133,4 @@ jobs:
             echo '## Verify keys' >> "$GITHUB_STEP_SUMMARY"
             echo '' >> "$GITHUB_STEP_SUMMARY"
             echo 'The checker terminated before producing a report.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Publish pull request comment
-        if: >-
-          always() &&
-          github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPORT: ${{ runner.temp }}/verify_keys.md
-        run: |
-          test -f "$REPORT" || exit 0
-          body="$(printf '%s\n' '<!-- verify_keys_report -->'; cat "$REPORT")"
-          comment_id="$(gh api --paginate "/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --jq '.[] | select(.body | contains("<!-- verify_keys_report -->")) | .id' | head -n 1)"
-          if [ -n "$comment_id" ]; then
-            gh api --method PATCH "/repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" -f body="$body" >/dev/null
-          else
-            gh api --method POST "/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null
           fi

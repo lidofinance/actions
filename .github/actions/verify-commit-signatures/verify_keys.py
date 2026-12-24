@@ -2,6 +2,7 @@
 """Validate the lifecycle policy of trusted OpenPGP public-key exports."""
 
 import os
+import re
 import sys
 import tempfile
 import time
@@ -15,12 +16,20 @@ from src.gpg import (
     find_public_key_files,
     parse_public_key_files,
 )
+from src.paths import TEAM_KEYS_DIRECTORY
 
 
 EDDSA_ALGORITHM = 22
-MAX_SIGNING_SUBKEY_LIFETIME_SECONDS = 366 * 24 * 60 * 60
+MAX_SIGNING_SUBKEY_LIFETIME_YEARS = 5
+MAX_SIGNING_SUBKEY_LIFETIME_SECONDS = MAX_SIGNING_SUBKEY_LIFETIME_YEARS * 366 * 24 * 60 * 60
 ROTATION_WINDOW_SECONDS = 30 * 24 * 60 * 60
 UNUSABLE_VALIDITIES = {"d", "e", "i", "r"}
+# Keys introduced by a pull request must use only addresses at this domain.
+ALLOWED_EMAIL_DOMAIN = "lido.fi"
+# KEY_POLICY_MODE: "pull_request" blocks only on problems a pull request
+# introduces; "audit" (the scheduled job) reports every current problem as an error.
+KEY_POLICY_MODES = {"pull_request", "audit"}
+UID_EMAIL = re.compile(r"<([^<>\s]+@[^<>\s]+)>\s*$|^([^<>\s]+@[^<>\s]+)$")
 
 
 @dataclass(frozen=True)
@@ -59,9 +68,56 @@ def active_signing_subkeys(entry: ContributorKeyFile) -> list[Subkey]:
     return [subkey for subkey in entry.active_subkeys if subkey.can_sign]
 
 
-def check_current_key_file(entry: ContributorKeyFile, now: int) -> list[Finding]:
-    """Apply current-state policy to one contributor's public-key export."""
+def uid_email(uid: str) -> str | None:
+    """Return the email address of a UID such as 'Name <user@example.org>'."""
+    match = UID_EMAIL.search(uid.strip())
+    return (match.group(1) or match.group(2)) if match else None
+
+
+def check_introduced_key(identity: str, primary: PrimaryKey, now: int) -> list[Finding]:
+    """Apply the stricter policy for a primary key that the pull request introduces."""
     findings: list[Finding] = []
+    for uid in sorted(primary.uids - primary.revoked_uids):
+        email = uid_email(uid)
+        if email is None or email.rsplit("@", 1)[1].lower() != ALLOWED_EMAIL_DOMAIN:
+            findings.append(
+                Finding(
+                    "error",
+                    f"{identity}: new primary key {primary.fingerprint} has UID {uid!r}; "
+                    f"keys added in a pull request may only use @{ALLOWED_EMAIL_DOMAIN} addresses",
+                )
+            )
+    usable = primary.validity not in UNUSABLE_VALIDITIES and any(
+        subkey.can_sign
+        and subkey.validity not in UNUSABLE_VALIDITIES
+        and (subkey.expires is None or subkey.expires > now)
+        for subkey in primary.subkeys
+    )
+    if not usable:
+        findings.append(
+            Finding(
+                "error",
+                f"{identity}: new primary key {primary.fingerprint} is expired, revoked, "
+                "or has no active signing subkey",
+            )
+        )
+    return findings
+
+
+def check_current_key_file(
+    entry: ContributorKeyFile, now: int, introduced: set[str], strict: bool = False
+) -> list[Finding]:
+    """Apply current-state policy to one contributor's public-key export.
+
+    introduced holds the primary-key fingerprints this pull request adds. Only
+    those keys must be usable and use @lido.fi addresses; keys added earlier
+    that have since expired produce warnings, so they never block a pull
+    request, including one that renews them. With strict (audit mode), an
+    export with no active signing subkey is always an error.
+    """
+    findings: list[Finding] = []
+    for fingerprint in sorted(introduced & set(entry.keys)):
+        findings.extend(check_introduced_key(entry.identity, entry.keys[fingerprint], now))
     if not entry.shared_uids:
         findings.append(
             Finding(
@@ -94,7 +150,10 @@ def check_current_key_file(entry: ContributorKeyFile, now: int) -> list[Finding]
                 )
             )
 
-    for subkey in index_signing_subkeys(entry).values():
+    # Expiry rules apply only to subkeys that can still sign: a revoked or
+    # expired subkey is harmless, and must stay in the export so the
+    # verifier keeps seeing its revocation.
+    for subkey in active_signing_subkeys(entry):
         if subkey.expires is None:
             findings.append(
                 Finding(
@@ -109,16 +168,27 @@ def check_current_key_file(entry: ContributorKeyFile, now: int) -> list[Finding]
                     f"{entry.identity}: signing subkey {subkey.fingerprint} has an invalid expiration",
                 )
             )
-        elif subkey.expires - subkey.created > MAX_SIGNING_SUBKEY_LIFETIME_SECONDS:
+        # Measure from now, not from creation: extending a subkey's expiry by up
+        # to the limit at a time is the expected rotation practice.
+        elif subkey.expires - now > MAX_SIGNING_SUBKEY_LIFETIME_SECONDS:
             findings.append(
                 Finding(
                     "error",
-                    f"{entry.identity}: signing subkey {subkey.fingerprint} is valid for more than one year",
+                    f"{entry.identity}: signing subkey {subkey.fingerprint} is valid for more than "
+                    f"{MAX_SIGNING_SUBKEY_LIFETIME_YEARS} years from now (expires {format_utc_date(subkey.expires)})",
                 )
             )
     active = active_signing_subkeys(entry)
-    if not active:
+    if not active and strict:
         findings.append(Finding("error", f"{entry.identity}: has no active signing subkey"))
+    elif not active and not introduced & set(entry.keys):
+        findings.append(
+            Finding(
+                "warning",
+                f"{entry.identity}: has no active signing subkey "
+                "(added before this pull request, so it does not block; renew or remove it)",
+            )
+        )
     if len(active) > 4:
         findings.append(
             Finding(
@@ -366,6 +436,21 @@ def materialize_base_key_root(
     files = run_command(
         "git", "ls-tree", "-r", "--name-only", base_sha, "--", relative_root
     ).stdout.splitlines()
+    if not files and current_root.name == "teams":
+        # Transitional: before the teams/ layout, team directories sat directly
+        # in trusted-gpg-keys/. Read them from there so the first pull request
+        # with the new layout still knows which keys were added earlier.
+        # Remove once the teams/ layout is on the default branch.
+        relative_root = Path(relative_root).parent.as_posix()
+        files = [
+            source
+            for source in run_command(
+                "git", "ls-tree", "-r", "--name-only", base_sha, "--", relative_root
+            ).stdout.splitlines()
+            if source.endswith(".asc")
+            and len(Path(source).relative_to(relative_root).parts) == 2
+            and Path(source).relative_to(relative_root).parts[0] != "github"
+        ]
     for source in files:
         target = destination / Path(source).relative_to(relative_root)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -377,13 +462,40 @@ def materialize_base_key_root(
 
 
 def collect_policy_findings(
-    before: KeySnapshot | None, after: KeySnapshot, now: int
+    before: KeySnapshot | None, after: KeySnapshot, now: int, strict: bool = False
 ) -> list[Finding]:
-    """Check exports added or changed since the base and describe their lifecycle."""
+    """Check every current export and describe changes since the base.
+
+    Only problems a pull request introduces block it. An error that the same
+    contributor export already had at the base commit is reported as a warning,
+    so existing problems never block unrelated pull requests. A changed or new
+    problem (for example a different count or expiry date) still blocks.
+    With strict (audit mode), every current problem stays an error.
+    """
+    previous = {
+        fingerprint
+        for entry in (before or {}).values()
+        for fingerprint in entry.keys
+    }
     findings: list[Finding] = []
     for identity, entry in after.items():
-        if before is None or before.get(identity) != entry:
-            findings.extend(check_current_key_file(entry, now))
+        base_entry = None if strict else (before or {}).get(identity)
+        existing_errors = (
+            {
+                finding.message
+                for finding in check_current_key_file(base_entry, now, set())
+                if finding.level == "error"
+            }
+            if base_entry is not None
+            else set()
+        )
+        for finding in check_current_key_file(entry, now, set(entry.keys) - previous, strict):
+            if finding.level == "error" and finding.message in existing_errors:
+                finding = Finding(
+                    "warning",
+                    f"{finding.message} (already present before this pull request, so it does not block)",
+                )
+            findings.append(finding)
     findings.extend(check_key_lifecycle_changes(before, after))
     return findings
 
@@ -425,8 +537,14 @@ def render_report(snapshot: KeySnapshot, findings: list[Finding]) -> str:
 
 def main() -> int:
     """Analyze head and base public-key trees, then write a policy report."""
-    key_root = Path(__file__).with_name("trusted-gpg-keys")
+    # An empty KEY_ROOT would resolve to the working directory; use the default.
+    key_root = Path(os.environ.get("KEY_ROOT") or TEAM_KEYS_DIRECTORY).resolve()
     try:
+        mode = os.environ.get("KEY_POLICY_MODE") or "pull_request"
+        if mode not in KEY_POLICY_MODES:
+            raise VerificationError(
+                f"KEY_POLICY_MODE must be one of {', '.join(sorted(KEY_POLICY_MODES))}: {mode!r}"
+            )
         base_value = os.environ.get("BASE_SHA", "")
         if not base_value:
             raise VerificationError("BASE_SHA is required")
@@ -436,9 +554,9 @@ def main() -> int:
         now = int(time.time())
         current = build_key_snapshot(key_root, now)
         with tempfile.TemporaryDirectory(prefix="gpg-key-policy-base-") as temporary:
-            base_root = Path(temporary) / "trusted-gpg-keys"
+            base_root = Path(temporary) / "teams"
             before = build_key_snapshot(base_root, now) if materialize_base_key_root(base_sha, key_root, base_root) else None
-        findings = collect_policy_findings(before, current, now)
+        findings = collect_policy_findings(before, current, now, strict=mode == "audit")
         content = render_report(current, findings)
     except VerificationError as error:
         findings = [Finding("error", str(error))]
