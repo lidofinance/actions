@@ -1,13 +1,17 @@
 name: Verify commit signatures
-description: Verify PR commit signatures against repository-authorized GPG public keys
+description: Verify PR or merge-queue commit signatures against the GPG public keys of the signer groups named in the repository's "valid-signatures" custom property
 
 inputs:
   base-sha:
-    description: SHA of the PR base commit
+    description: SHA of the base commit (pull_request.base.sha or merge_group.base_sha)
     required: true
   head-sha:
-    description: SHA of the PR head commit
+    description: SHA of the head commit (pull_request.head.sha or merge_group.head_sha)
     required: true
+  github-token:
+    description: Token used to read the repository's custom properties (needs only metadata read access, which GITHUB_TOKEN always has)
+    required: false
+    default: ${{ github.token }}
 
 runs:
   using: composite
@@ -19,3 +23,6 @@ runs:
         BASE_SHA: ${{ inputs.base-sha }}
         HEAD_SHA: ${{ inputs.head-sha }}
         GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        GITHUB_EVENT_NAME: ${{ github.event_name }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}

@@ -7,8 +7,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from config import GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS, REPOSITORIES
+from config import GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS, SIGNER_GROUPS_PROPERTY
 from src.commands import VerificationError, run_command
+from src.paths import GITHUB_WEB_FLOW_KEY_FILE, TEAM_KEYS_DIRECTORY
+from src.properties import fetch_custom_property_values, parse_signer_groups
 
 
 BAD_GPG_STATUSES = (
@@ -80,7 +82,12 @@ def verify_commit_signature(
     if primary in GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS:
         parents = run_command("git", "show", "-s", "--format=%P", commit).stdout.split()
         if len(parents) != 2:
-            raise VerificationError(f"{commit}: GitHub-signed commit is not a two-parent merge")
+            hint = ""
+            if os.environ.get("GITHUB_EVENT_NAME") == "merge_group":
+                hint = "; configure the merge queue to use the 'Merge commit' method"
+            raise VerificationError(
+                f"{commit}: GitHub-signed commit is not a two-parent merge{hint}"
+            )
         expected = run_command(
             "git", "merge-tree", "--write-tree", "--no-messages", *parents, check=False
         )
@@ -100,6 +107,8 @@ def verify_commit_signature(
 
 def main() -> None:
     """Read GitHub Action inputs and execute PR commit verification."""
+    # Remove the token from the environment so no git or gpg subprocess inherits it.
+    token = os.environ.pop("GITHUB_TOKEN", "")
     base_sha = os.environ.get("BASE_SHA", "")
     if not base_sha:
         raise VerificationError("BASE_SHA is required")
@@ -115,16 +124,22 @@ def main() -> None:
     ).stdout.strip()
 
     repository = os.environ.get("GITHUB_REPOSITORY", "")
-    if not repository or repository.startswith("/") or repository.endswith("/") or repository.count("/") > 1:
-        raise VerificationError(f"invalid GITHUB_REPOSITORY value: {repository!r}")
-    policy = REPOSITORIES.get(repository) or REPOSITORIES.get(repository.rsplit("/", 1)[-1])
-    if policy is None:
-        raise VerificationError(f"no signer policy is configured for repository {repository!r}")
+    # Read the property on every run: the event payload is a snapshot that
+    # re-runs reuse, so an admin's change there would not take effect.
+    signer_groups = parse_signer_groups(
+        fetch_custom_property_values(
+            os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+            repository,
+            token,
+        ),
+        SIGNER_GROUPS_PROPERTY,
+        repository,
+    )
+    print(f"Signer groups from {SIGNER_GROUPS_PROPERTY!r}: {', '.join(signer_groups)}")
 
-    key_root = Path(__file__).with_name("trusted-gpg-keys")
     public_key_files: list[Path] = []
-    for group in policy.signers:
-        group_directory = key_root / group
+    for group in signer_groups:
+        group_directory = TEAM_KEYS_DIRECTORY / group
         if not group_directory.is_dir():
             raise VerificationError(f"configured signer group {group!r} has no public-key directory")
         public_key_files.extend(
@@ -146,7 +161,7 @@ def main() -> None:
                 "GitHub web-flow keys must not be configured as contributor signers"
             )
 
-        github_key_file = Path(__file__).with_name("github-web-flow.asc")
+        github_key_file = GITHUB_WEB_FLOW_KEY_FILE
         all_primary_keys = import_public_keys([github_key_file], gpg_env)
         if all_primary_keys != allowed_primary_keys | GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS:
             raise VerificationError(

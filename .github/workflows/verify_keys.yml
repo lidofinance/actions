@@ -5,28 +5,100 @@ on:
     paths:
       - .github/actions/verify-commit-signatures/**
       - .github/workflows/verify_keys.yml
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
 
 permissions:
   contents: read
-  pull-requests: write
 
 jobs:
   verify:
+    if: github.event_name == 'pull_request'
     name: Verify keys
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Checkout trusted verifier from base
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: verifier
+          persist-credentials: false
+
       - name: Checkout pull request head
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
           fetch-depth: 0
           persist-credentials: false
 
       - name: Verify keys
-        continue-on-error: true
+        working-directory: candidate
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          KEY_ROOT: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
+          REPORT: ${{ runner.temp }}/verify_keys.md
+        run: |
+          set -o pipefail
+          if [ -f ../verifier/.github/actions/verify-commit-signatures/src/paths.py ]; then
+            python3 ../verifier/.github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
+          else
+            # The base revision predates the teams/ layout and KEY_ROOT input.
+            # Put candidate keys in that revision's key directory, then run its checker.
+            python3 - <<'PY'
+          import os
+          import shutil
+          from pathlib import Path
+
+          legacy_root = Path('../verifier/.github/actions/verify-commit-signatures/trusted-gpg-keys')
+          candidate_root = Path(os.environ['KEY_ROOT'])
+          for group in legacy_root.iterdir():
+              if group.is_dir():
+                  shutil.rmtree(group)
+          for group in candidate_root.iterdir():
+              if group.is_dir():
+                  shutil.copytree(group, legacy_root / group.name, symlinks=True)
+          PY
+            (cd ../verifier && python3 .github/actions/verify-commit-signatures/verify_keys.py) | tee "$REPORT"
+            # The base checker validates continuity with the old key layout.
+            # Also gate this migration on the candidate's current-state policy.
+            printf '\n' | tee -a "$REPORT"
+            python3 .github/actions/verify-commit-signatures/verify_keys.py \
+              | sed '1s/^## Verify keys$/## Verify keys: candidate key policy/' \
+              | tee -a "$REPORT"
+          fi
+
+      - name: Publish job summary
+        if: always()
+        env:
+          REPORT: ${{ runner.temp }}/verify_keys.md
+        run: |
+          if [ -f "$REPORT" ]; then
+            cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '## Verify keys' >> "$GITHUB_STEP_SUMMARY"
+            echo '' >> "$GITHUB_STEP_SUMMARY"
+            echo 'The checker terminated before producing a report.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  audit:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    name: Audit current keys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Verify current keys
+        env:
+          BASE_SHA: ${{ github.sha }}
+          # Fail on every current key problem, including ones that only warn in pull requests.
+          KEY_POLICY_MODE: audit
           REPORT: ${{ runner.temp }}/verify_keys.md
         run: |
           set -o pipefail
@@ -43,22 +115,4 @@ jobs:
             echo '## Verify keys' >> "$GITHUB_STEP_SUMMARY"
             echo '' >> "$GITHUB_STEP_SUMMARY"
             echo 'The checker terminated before producing a report.' >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Publish pull request comment
-        if: >-
-          always() &&
-          github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPORT: ${{ runner.temp }}/verify_keys.md
-        run: |
-          test -f "$REPORT" || exit 0
-          body="$(printf '%s\n' '<!-- verify_keys_report -->'; cat "$REPORT")"
-          comment_id="$(gh api --paginate "/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --jq '.[] | select(.body | contains("<!-- verify_keys_report -->")) | .id' | head -n 1)"
-          if [ -n "$comment_id" ]; then
-            gh api --method PATCH "/repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" -f body="$body" >/dev/null
-          else
-            gh api --method POST "/repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null
           fi

@@ -2,22 +2,21 @@ name: Verify commit signatures
 
 on:
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
 
 jobs:
   verify:
-    # TODO: Remove this exemption after lidofinance/actions is added to config.py.
-    if: github.repository != 'lidofinance/actions'
     name: Verify commit signatures
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Checkout pull request head
+      - name: Checkout pull request or merge group head
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -25,5 +24,5 @@ jobs:
         # used main branch instead of hash during an initial rollout, with the `permissions: contents: read` it's harmless
         uses: lidofinance/actions/.github/actions/verify-commit-signatures@main
         with:
-          base-sha: ${{ github.event.pull_request.base.sha }}
-          head-sha: ${{ github.event.pull_request.head.sha }}
+          base-sha: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          head-sha: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
