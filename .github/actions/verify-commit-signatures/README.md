@@ -35,6 +35,8 @@ Only `teams/` holds signer groups, so a `valid-signatures` value can never selec
 
 ## Key policy checks
 
+Primary keys and signing subkeys must use EdDSA, RSA with at least 2048 bits, or ECDSA on NIST P-256/P-384/P-521.
+
 `verify_keys.py` checks the trusted keys in two modes, set by `KEY_POLICY_MODE`:
 
 - `pull_request` (default, the **Verify keys** PR check): only problems the pull request introduces block it. Keys it adds must have an active signing subkey and use only `@lido.fi` addresses. Problems a key already had before the pull request, including expiry, are warnings.

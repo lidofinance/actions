@@ -9,7 +9,8 @@ from pathlib import Path
 
 from config import GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS, SIGNER_GROUPS_PROPERTY
 from src.commands import VerificationError, run_command
-from src.paths import GITHUB_WEB_FLOW_KEY_FILE, TEAM_KEYS_DIRECTORY
+from src.gpg import parse_public_key_files
+from src.paths import ACTION_DIRECTORY, GITHUB_WEB_FLOW_KEY_FILE, TEAM_KEYS_DIRECTORY
 from src.properties import fetch_custom_property_values, parse_signer_groups
 
 
@@ -58,6 +59,19 @@ def import_public_keys(files: list[Path], gpg_env: dict[str, str]) -> set[str]:
             "none of the configured public-key files contains a primary GPG key"
         )
     return fingerprints
+
+
+def key_files_by_fingerprint(files: list[Path]) -> dict[str, str]:
+    """Map each primary-key fingerprint to its key file, relative to the action directory."""
+    key_files: dict[str, str] = {}
+    for source, primary_keys in parse_public_key_files(files).items():
+        try:
+            path = source.resolve().relative_to(ACTION_DIRECTORY).as_posix()
+        except ValueError:
+            path = source.as_posix()
+        for primary in primary_keys:
+            key_files[primary.fingerprint] = path
+    return key_files
 
 
 def verify_commit_signature(
@@ -170,6 +184,7 @@ def main() -> None:
             raise VerificationError(
                 f"{github_key_file}: GitHub web-flow key fingerprints do not match the pinned policy"
             )
+        key_files = key_files_by_fingerprint([*public_key_files, github_key_file])
 
         merge_base = run_command(
             "git", "merge-base", base_sha, head_sha, check=False
@@ -197,7 +212,7 @@ def main() -> None:
             except VerificationError as error:
                 errors.append(str(error))
                 continue
-            print(f"verified {commit}  {primary_fingerprint}")
+            print(f"{commit}  {primary_fingerprint}  {key_files[primary_fingerprint]}")
 
         if errors:
             for error in errors:
