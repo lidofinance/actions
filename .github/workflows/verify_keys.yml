@@ -32,19 +32,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Detect base checker
-        id: base
-        run: |
-          # The base commit runs the checker unless it predates the teams/ key
-          # layout and the KEY_ROOT input (only the pull request that adds them).
-          if [ -f verifier/.github/actions/verify-commit-signatures/src/paths.py ]; then
-            echo "layout=teams" >> "$GITHUB_OUTPUT"
-          else
-            echo "layout=legacy" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Verify keys
-        if: steps.base.outputs.layout == 'teams'
+        # The base commit's checker judges the pull request's keys, so a pull
+        # request cannot weaken the policy that checks it.
         working-directory: candidate
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -53,40 +43,6 @@ jobs:
         run: |
           set -o pipefail
           python3 ../verifier/.github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
-
-      # Bootstrap for the pull request that introduces the teams/ layout. Remove
-      # both bootstrap steps once that layout is on the default branch.
-      - name: Verify keys with the base checker (bootstrap)
-        if: steps.base.outputs.layout == 'legacy'
-        working-directory: verifier
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CANDIDATE_KEYS: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
-          REPORT: ${{ runner.temp }}/verify_keys.md
-        run: |
-          set -o pipefail
-          # The base checker only reads trusted-gpg-keys/<team>/ next to itself:
-          # replace its team directories with the candidate's.
-          legacy_root=.github/actions/verify-commit-signatures/trusted-gpg-keys
-          find "$legacy_root" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
-          cp -R -- "$CANDIDATE_KEYS"/. "$legacy_root"/
-          python3 .github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
-
-      - name: Verify candidate key policy (bootstrap)
-        if: steps.base.outputs.layout == 'legacy'
-        working-directory: candidate
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          KEY_ROOT: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
-          REPORT: ${{ runner.temp }}/verify_keys.md
-        run: |
-          set -o pipefail
-          # The base checker predates the current rules; also apply them.
-          # This runs the pull request's own checker, so it can only add failures.
-          printf '\n' >> "$REPORT"
-          python3 .github/actions/verify-commit-signatures/verify_keys.py \
-            | sed '1s/^## Verify keys$/## Verify keys: candidate key policy/' \
-            | tee -a "$REPORT"
 
       - name: Publish job summary
         if: always()

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -16,6 +17,20 @@ import verify_keys as policy
 from src import gpg
 from src import commands
 from src.commands import VerificationError
+
+
+def fixture_git_arguments(*args: str) -> list[str]:
+    """Git arguments that create unsigned fixture commits, whatever the user's Git configuration."""
+    return [
+        "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+        *args,
+    ]
+
+
+def commit_arguments(message: str) -> list[str]:
+    """Git arguments for an unsigned fixture commit."""
+    return fixture_git_arguments("commit", "-qm", message)
 
 
 class VerifyKeysTest(unittest.TestCase):
@@ -58,6 +73,224 @@ class VerifyKeysTest(unittest.TestCase):
         source = root / "secops" / "alice.asc"
         source.write_text("public key fixture", encoding="utf-8")
         return source
+
+    def enter_git_repository(self) -> Path:
+        """Create a one-commit Git repository without keys and make it the working directory."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        repository = Path(temporary.name)
+        (repository / "README").write_text("no keys\n", encoding="utf-8")
+        for args in (["init", "-q"], ["add", "README"], commit_arguments("base")):
+            subprocess.run(["git", *args], cwd=repository, check=True, capture_output=True)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(repository)
+        return repository
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_resolve_commit(self) -> None:
+        """Require the variable and resolve it to a full commit SHA."""
+        self.enter_git_repository()
+        head = commands.run_command("git", "rev-parse", "HEAD").stdout.strip()
+        with patch.dict(os.environ, {"BASE_SHA": "HEAD"}):
+            self.assertEqual(commands.resolve_commit("BASE_SHA"), head)
+        for value, error in (("", "BASE_SHA is required"), ("no-such-ref", "rev-parse")):
+            with self.subTest(value=value), patch.dict(os.environ, {"BASE_SHA": value}):
+                with self.assertRaisesRegex(VerificationError, error):
+                    commands.resolve_commit("BASE_SHA")
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_base_without_keys_is_rejected(self) -> None:
+        """Fail closed when the base commit has no keys to compare against."""
+        self.enter_git_repository()
+        with tempfile.TemporaryDirectory() as destination:
+            with self.assertRaisesRegex(VerificationError, "has no public keys under keys/teams"):
+                policy.materialize_base_key_root("HEAD", "keys/teams", Path(destination))
+
+    @unittest.skipUnless(shutil.which("git"), "git is required")
+    def test_base_key_root_with_non_ascii_path(self) -> None:
+        """Copy base files whose names Git would quote in its default output."""
+        repository = self.enter_git_repository()
+        (repository / "keys" / "teams" / "devops").mkdir(parents=True)
+        (repository / "keys" / "teams" / "devops" / "andré.asc").write_text("fixture\n", encoding="utf-8")
+        subprocess.run(["git", "add", "keys"], check=True, capture_output=True)
+        subprocess.run(["git", *commit_arguments("non-ASCII key file")], check=True, capture_output=True)
+        with tempfile.TemporaryDirectory() as destination:
+            policy.materialize_base_key_root("HEAD", "keys/teams", Path(destination))
+            self.assertEqual((Path(destination) / "devops" / "andré.asc").read_text(encoding="utf-8"), "fixture\n")
+
+    def test_annotation_escapes_command_values(self) -> None:
+        """Keep finding text and file paths from ending a workflow command or starting another."""
+        finding = policy.Finding("error", "100% bad\r\n::warning::injected")
+        self.assertEqual(
+            policy.annotation(finding, "keys/a:b,c.asc"),
+            "::error file=keys/a%3Ab%2Cc.asc,line=1::100%25 bad%0D%0A::warning::injected",
+        )
+        self.assertEqual(policy.annotation(finding, None), "::error::100%25 bad%0D%0A::warning::injected")
+
+    def enter_key_repository(self) -> None:
+        """Enter a fixture Git repository and create a GnuPG home for fixture keys."""
+        self.repository = self.enter_git_repository()
+        self.gnupg = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.gnupg)
+        self.gnupg.chmod(0o700)
+
+    def run_tool(self, *args: str) -> str:
+        """Run a command in the fixture repository with the fixture GnuPG home."""
+        env = os.environ | {"GNUPGHOME": str(self.gnupg)}
+        return subprocess.run(args, env=env, check=True, capture_output=True, text=True).stdout
+
+    def commit_key(self, fingerprint: str, path: str) -> None:
+        """Write a fixture key's export to path and commit it."""
+        target = self.repository / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(self.run_tool("gpg", "--batch", "--armor", "--export", fingerprint), encoding="utf-8")
+        self.run_tool("git", "add", path)
+        self.run_tool("git", *commit_arguments(path))
+
+    def commit_new_key(self, uid: str, path: str) -> str:
+        """Generate a key with a one-year signing subkey, commit its export, and return its fingerprint."""
+        gpg = ["gpg", "--batch", "--passphrase", ""]
+        self.run_tool(*gpg, "--quick-generate-key", uid, "ed25519", "cert", "never")
+        listing = self.run_tool(*gpg, "--with-colons", "--list-keys", uid)
+        fingerprint = next(line.split(":")[9] for line in listing.splitlines() if line.startswith("fpr:"))
+        self.run_tool(*gpg, "--quick-add-key", fingerprint, "ed25519", "sign", "1y")
+        self.commit_key(fingerprint, path)
+        return fingerprint
+
+    def run_policy_annotations(self, base: str) -> list[str]:
+        """Run verify_keys.py's main() on the fixture keys; return its annotation lines."""
+        annotations = io.StringIO()
+        environment = {"KEY_ROOT": str(self.repository / "keys" / "teams"), "BASE_SHA": base, "KEY_POLICY_MODE": ""}
+        with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()), redirect_stderr(annotations):
+            self.assertEqual(policy.main(), 1)
+        return annotations.getvalue().splitlines()
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "git and gpg are required")
+    def test_findings_on_changed_key_files_are_file_annotations(self) -> None:
+        """Attach findings on keys the pull request adds or changes to their files, listed first."""
+        self.enter_key_repository()
+        self.commit_new_key("Old Signer <old@lido.fi>", "keys/teams/devops/old.asc")
+        base = self.run_tool("git", "rev-parse", "HEAD").strip()
+        new = self.commit_new_key("New Signer <new@example.invalid>", "keys/teams/devops/new.asc")
+
+        lines = self.run_policy_annotations(base)
+        self.assertEqual(
+            lines[0],
+            f"::error file=keys/teams/devops/new.asc,line=1::devops/new: new primary key {new} has UID "
+            "'New Signer <new@example.invalid>'; keys added in a pull request may only use @lido.fi addresses",
+        )
+        new_warnings = [line for line in lines[1:] if "devops/new:" in line]
+        old_warnings = [line for line in lines[1:] if "devops/old:" in line]
+        self.assertEqual(lines[1:], new_warnings + old_warnings)
+        self.assertTrue(new_warnings and old_warnings, lines)
+        for line in new_warnings:
+            self.assertTrue(line.startswith("::warning file=keys/teams/devops/new.asc,line=1::"), line)
+        for line in old_warnings:
+            self.assertTrue(line.startswith("::warning::"), line)
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "git and gpg are required")
+    def test_base_branch_changes_after_branching_are_not_file_annotations(self) -> None:
+        """Attach only the pull request's own changes to files, not later changes on the base branch."""
+        self.enter_key_repository()
+        old = self.commit_new_key("Old Signer <old@lido.fi>", "keys/teams/devops/old.asc")
+        self.run_tool("git", "branch", "pull-request")
+        # The base branch changes old.asc after the pull request branched off.
+        self.run_tool("gpg", "--batch", "--passphrase", "", "--quick-add-uid", old, "Old Signer <old.signer@lido.fi>")
+        self.commit_key(old, "keys/teams/devops/old.asc")
+        base = self.run_tool("git", "rev-parse", "HEAD").strip()
+        self.run_tool("git", "checkout", "-q", "pull-request")
+        self.commit_new_key("New Signer <new@example.invalid>", "keys/teams/devops/new.asc")
+
+        lines = self.run_policy_annotations(base)
+        located = [line for line in lines if " file=" in line]
+        self.assertTrue(located, lines)
+        self.assertTrue(all("file=keys/teams/devops/new.asc," in line for line in located), located)
+        self.assertIn("::warning::devops/old: UID removed from primary key", "\n".join(lines))
+
+    def commit_readme(self, text: str) -> str:
+        """Commit a README change and return the new commit."""
+        (self.repository / "README").write_text(text, encoding="utf-8")
+        self.run_tool("git", "add", "README")
+        self.run_tool("git", *commit_arguments(text))
+        return self.run_tool("git", "rev-parse", "HEAD").strip()
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "git and gpg are required")
+    def test_criss_cross_history_still_gets_file_annotations(self) -> None:
+        """Use one merge base when criss-cross merges leave several."""
+        self.enter_key_repository()
+        self.commit_new_key("Old Signer <old@lido.fi>", "keys/teams/devops/old.asc")
+        self.run_tool("git", "branch", "pull-request")
+        base_side = self.commit_readme("base side\n")
+        self.run_tool("git", "checkout", "-q", "pull-request")
+        pull_request_side = self.commit_readme("pull request side\n")
+        # Merge each side into the other, so the two tips have two merge bases.
+        self.run_tool("git", *fixture_git_arguments("merge", "-q", "-s", "ours", "-m", "merge base side", base_side))
+        self.run_tool("git", "checkout", "-q", "--detach", base_side)
+        self.run_tool(
+            "git", *fixture_git_arguments("merge", "-q", "-s", "ours", "-m", "merge pull request side", pull_request_side)
+        )
+        base = self.run_tool("git", "rev-parse", "HEAD").strip()
+        self.run_tool("git", "checkout", "-q", "pull-request")
+        self.assertEqual(len(self.run_tool("git", "merge-base", "--all", base, "HEAD").split()), 2)
+        new = self.commit_new_key("New Signer <new@example.invalid>", "keys/teams/devops/new.asc")
+
+        lines = self.run_policy_annotations(base)
+        self.assertTrue(lines[0].startswith("::error file=keys/teams/devops/new.asc,line=1::"), lines)
+        self.assertIn(f"devops/new: new primary key {new} has UID", lines[0])
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "git and gpg are required")
+    def test_unrelated_base_reports_findings_without_files(self) -> None:
+        """Print findings without file locations when the base shares no history with the branch."""
+        self.enter_key_repository()
+        self.commit_new_key("Old Signer <old@lido.fi>", "keys/teams/devops/old.asc")
+        branch = self.run_tool("git", "rev-parse", "--abbrev-ref", "HEAD").strip()
+        # Same files, no shared history.
+        self.run_tool("git", "checkout", "-q", "--orphan", "unrelated")
+        self.run_tool("git", *commit_arguments("unrelated base"))
+        base = self.run_tool("git", "rev-parse", "HEAD").strip()
+        self.run_tool("git", "checkout", "-q", branch)
+        new = self.commit_new_key("New Signer <new@example.invalid>", "keys/teams/devops/new.asc")
+
+        lines = self.run_policy_annotations(base)
+        self.assertFalse([line for line in lines if " file=" in line], lines)
+        self.assertIn(
+            f"::error::devops/new: new primary key {new} has UID 'New Signer <new@example.invalid>'; "
+            "keys added in a pull request may only use @lido.fi addresses",
+            lines,
+        )
+
+    def test_key_file_names_must_be_plain(self) -> None:
+        """Reject group and member names that could break the report or workflow commands."""
+        for relative in ("DevOps/alice.asc", "devops/Alice.asc", "devops/a\n::warning::injected.asc", "devops/.alice.asc"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as temporary:
+                source = Path(temporary) / relative
+                source.parent.mkdir()
+                source.write_text("public key fixture", encoding="utf-8")
+                with self.assertRaisesRegex(VerificationError, "<member> matching") as raised:
+                    gpg.find_public_key_files(Path(temporary))
+                self.assertNotIn("\n", str(raised.exception))
+
+    def test_report_replaces_control_characters_in_uids(self) -> None:
+        """Keep a UID with line breaks from starting a workflow command in the report."""
+        primary = self.build_primary_key()
+        primary.uids = {"Eve\r::warning::injected\n<eve@lido.fi>"}
+        report = policy.render_report({"secops/eve": self.build_entry("secops/eve", primary)}, [])
+        self.assertIn("| secops/eve | Eve ::warning::injected <eve@lido.fi> |", report)
+        self.assertFalse([line for line in report.splitlines() if line.startswith("::")], report)
+
+    def test_primary_capabilities_ignore_whole_key_letters(self) -> None:
+        """Read a primary key's own capabilities from lowercase letters only."""
+        listing = (
+            "pub:u:255:22:1234:1:::u:::cSC::::::23::0:\n"
+            f"fpr:::::::::{'A' * 40}:\n"
+            "sub:u:255:22:5678:2:31536002:::::s::::::23:\n"
+            f"fpr:::::::::{'B' * 40}:\n"
+        )
+        primary = gpg.parse_gpg_key_listing(Path("alice.asc"), listing)[0]
+        self.assertFalse(primary.can_sign)
+        self.assertTrue(primary.subkeys[0].can_sign)
+        primary.capabilities = "scSC"
+        self.assertTrue(primary.can_sign)
 
     def test_gpg_listing_parses_primary_and_signing_subkey(self) -> None:
         """Parse the primary key, UID, and signing-subkey records from GnuPG."""
@@ -131,9 +364,7 @@ class VerifyKeysTest(unittest.TestCase):
             )
             with patch.object(policy, "parse_public_key_files", return_value={source: [primary]}):
                 snapshot = policy.build_key_snapshot(root, now)
-                findings = policy.collect_policy_findings(
-                    None, snapshot, now
-                )
+                findings = policy.collect_policy_findings({}, snapshot, now)
         self.assertFalse([finding for finding in findings if finding.level == "error"])
         messages = "\n".join(finding.message for finding in findings)
         self.assertIn("rotation in progress", messages)
@@ -147,9 +378,8 @@ class VerifyKeysTest(unittest.TestCase):
             scanned.append(root)
             raise VerificationError("stop after recording the key root")
 
-        completed = subprocess.CompletedProcess([], 0, stdout="0" * 40 + "\n", stderr="")
-        with patch.dict(os.environ, {"KEY_ROOT": "", "BASE_SHA": "HEAD"}), \
-                patch.object(policy, "run_command", return_value=completed), \
+        with patch.dict(os.environ, {"KEY_ROOT": ""}), \
+                patch.object(policy, "resolve_commit", return_value="0" * 40), \
                 patch.object(policy, "build_key_snapshot", side_effect=record), \
                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             policy.main()
@@ -420,7 +650,7 @@ class VerifyKeysTest(unittest.TestCase):
         self.assertIn("secops/amarao: rotation has more than two active signing subkeys beyond 30 days", errors)
 
     def test_audit_mode_reports_existing_problems_as_errors(self) -> None:
-        """Let the scheduled audit fail on problems that never block pull requests."""
+        """Let the audit fail on problems that never block pull requests."""
         now = 10_000_000
         primary, subkeys = self.build_long_lived_rotation(now)
         primary.expires = now + 10 * 366 * 24 * 60 * 60
@@ -456,9 +686,7 @@ class VerifyKeysTest(unittest.TestCase):
             )
             with patch.object(policy, "parse_public_key_files", return_value={source: [primary]}):
                 snapshot = policy.build_key_snapshot(root, now)
-                findings = policy.collect_policy_findings(
-                    None, snapshot, now
-                )
+                findings = policy.collect_policy_findings({}, snapshot, now)
         self.assertIn(
             "rotation has more than two active signing subkeys beyond 30 days",
             "\n".join(finding.message for finding in findings),
@@ -484,8 +712,6 @@ class VerifyKeysTest(unittest.TestCase):
 
         messages = "\n".join(finding.message for finding in findings)
         self.assertIn("secops/existing: has no active signing subkey", messages)
-        self.assertNotIn("signer group 'devops' is not used", messages)
-        self.assertNotIn("contributor export added", messages)
 
     def test_current_policy_checks_changed_exports(self) -> None:
         """Apply current-state checks when an existing export is changed."""

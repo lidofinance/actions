@@ -2,144 +2,49 @@
 """Verify GPG signatures on pull-request commits."""
 
 import os
-import re
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from config import GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS, SIGNER_GROUPS_PROPERTY
-from src.commands import VerificationError, run_command
-from src.gpg import parse_public_key_files
+from src.commands import VerificationError, resolve_commit, run_command
+from src.gpg import FINGERPRINT, parse_gpg_key_listing, parse_public_key_files
 from src.paths import ACTION_DIRECTORY, GITHUB_WEB_FLOW_KEY_FILE, TEAM_KEYS_DIRECTORY
 from src.properties import fetch_custom_property_values, parse_signer_groups
 
 
-# Merge-queue commits are created by GitHub, not by a trusted signer.
-UNSUPPORTED_EVENTS = frozenset({"merge_group"})
+# GnuPG status codes that make a signature unacceptable, with the reason to show.
+# Checked in this order; the first one present is reported.
+BAD_GPG_STATUSES = {
+    "EXPKEYSIG": "signing key has expired",
+    "REVKEYSIG": "signing key is revoked",
+    "EXPSIG": "signature has expired",
+    "BADSIG": "bad signature: the commit does not match what was signed",
+    "NO_PUBKEY": "signing key is not in trusted-gpg-keys",
+    "ERRSIG": "signature could not be checked",
+    "NODATA": "signature contains no valid OpenPGP data",
+}
+# Status codes whose first argument is the key ID of the signing key.
+KEY_ID_STATUSES = ("ERRSIG", "NO_PUBKEY", "BADSIG", "EXPKEYSIG", "REVKEYSIG", "EXPSIG", "GOODSIG")
+SUMMARY_TITLE = "## Verify commit signatures"
 
-BAD_GPG_STATUSES = (
-    "BADSIG",
-    "ERRSIG",
-    "EXPSIG",
-    "EXPKEYSIG",
-    "REVKEYSIG",
-    "NO_PUBKEY",
-    "NODATA",
-)
-
-
-def import_public_keys(files: list[Path], gpg_env: dict[str, str]) -> set[str]:
-    """Import selected public-key files and return all primary fingerprints."""
-    for key_file in files:
-        result = run_command(
-            "gpg", "--batch", "--no-tty", "--no-options", "--no-autostart",
-            "--no-auto-key-retrieve", "--no-auto-key-import", "--import", str(key_file),
-            env=gpg_env,
-            check=False,
-        )
-        if result.returncode:
-            raise VerificationError(
-                f"cannot import GPG public key {key_file.name}: {result.stderr.strip()}"
-            )
-
-    output = run_command(
-        "gpg", "--batch", "--no-options", "--with-colons", "--list-keys", env=gpg_env
-    ).stdout
-    fingerprints: set[str] = set()
-    awaiting_fingerprint = False
-    for line in output.splitlines():
-        fields = line.split(":")
-        if fields[0] == "pub":
-            awaiting_fingerprint = True
-        elif fields[0] == "fpr" and awaiting_fingerprint:
-            fingerprints.add(fields[9].upper())
-            awaiting_fingerprint = False
-    if not fingerprints:
-        raise VerificationError(
-            "none of the configured public-key files contains a primary GPG key"
-        )
-    return fingerprints
+# Maps a fingerprint or long key ID (primary or subkey) to (primary fingerprint, key file).
+KeyIndex = dict[str, tuple[str, str]]
 
 
-def key_files_by_fingerprint(files: list[Path]) -> dict[str, str]:
-    """Map each primary-key fingerprint to its key file, relative to the action directory."""
-    key_files: dict[str, str] = {}
-    for source, primary_keys in parse_public_key_files(files).items():
-        try:
-            path = source.resolve().relative_to(ACTION_DIRECTORY).as_posix()
-        except ValueError:
-            path = source.as_posix()
-        for primary in primary_keys:
-            key_files[primary.fingerprint] = path
-    return key_files
+@dataclass
+class CommitResult:
+    """The outcome for one commit, as shown in the log and the job summary."""
+
+    commit: str
+    key: str = ""  # primary fingerprint, or the key ID GnuPG reported for an unknown key
+    key_file: str = ""  # relative to the action directory; empty for an unknown key
+    problem: str = ""  # empty when the commit is verified
 
 
-def verify_commit_signature(
-    commit: str,
-    gpg_env: dict[str, str],
-    allowed_primary_keys: set[str],
-) -> str:
-    """Verify one commit and return the signature's primary-key fingerprint."""
-    result = run_command("git", "verify-commit", "--raw", commit, env=gpg_env, check=False)
-    status = result.stdout + result.stderr
-    if result.returncode or any(f"[GNUPG:] {code}" in status for code in BAD_GPG_STATUSES):
-        raise VerificationError(
-            f"{commit}: invalid, expired, revoked, or unverifiable GPG signature"
-        )
-
-    matches = re.findall(
-        r"^\[GNUPG:\] VALIDSIG [0-9A-F]+ .* ([0-9A-F]+)$",
-        status,
-        re.MULTILINE,
-    )
-    if len(matches) != 1:
-        raise VerificationError(f"{commit}: GPG did not report exactly one valid signature")
-    primary = matches[0]
-
-    if primary in GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS:
-        parents = run_command("git", "show", "-s", "--format=%P", commit).stdout.split()
-        if len(parents) != 2:
-            raise VerificationError(f"{commit}: GitHub-signed commit is not a two-parent merge")
-        expected = run_command(
-            "git", "merge-tree", "--write-tree", "--no-messages", *parents, check=False
-        )
-        if expected.returncode:
-            raise VerificationError(
-                f"{commit}: GitHub-signed merge is not reproducible as a clean merge"
-            )
-        actual_tree = run_command("git", "show", "-s", "--format=%T", commit).stdout.strip()
-        if expected.stdout.strip() != actual_tree:
-            raise VerificationError(
-                f"{commit}: GitHub-signed merge tree contains changes beyond the clean parent merge"
-            )
-    elif primary not in allowed_primary_keys:
-        raise VerificationError(f"{commit}: signed by untrusted primary key {primary}")
-    return primary
-
-
-def main() -> None:
-    """Read GitHub Action inputs and execute PR commit verification."""
-    # Remove the token from the environment so no git or gpg subprocess inherits it.
-    token = os.environ.pop("GITHUB_TOKEN", "")
-    if os.environ.get("GITHUB_EVENT_NAME") in UNSUPPORTED_EVENTS:
-        raise VerificationError(
-            f"the {os.environ['GITHUB_EVENT_NAME']} event is not supported; "
-            "commit signatures are verified only on pull requests"
-        )
-    base_sha = os.environ.get("BASE_SHA", "")
-    if not base_sha:
-        raise VerificationError("BASE_SHA is required")
-    base_sha = run_command(
-        "git", "rev-parse", "--verify", "--end-of-options", f"{base_sha}^{{commit}}"
-    ).stdout.strip()
-
-    head_sha = os.environ.get("HEAD_SHA", "")
-    if not head_sha:
-        raise VerificationError("HEAD_SHA is required")
-    head_sha = run_command(
-        "git", "rev-parse", "--verify", "--end-of-options", f"{head_sha}^{{commit}}"
-    ).stdout.strip()
-
+def load_signer_key_files(token: str) -> tuple[tuple[str, ...], list[Path]]:
+    """Return the repository's signer groups and their public-key files."""
     repository = os.environ.get("GITHUB_REPOSITORY", "")
     # Read the property on every run: the event payload is a snapshot that
     # re-runs reuse, so an admin's change there would not take effect.
@@ -154,18 +59,216 @@ def main() -> None:
     )
     print(f"Signer groups from {SIGNER_GROUPS_PROPERTY!r}: {', '.join(signer_groups)}")
 
-    public_key_files: list[Path] = []
+    files: list[Path] = []
     for group in signer_groups:
         group_directory = TEAM_KEYS_DIRECTORY / group
         if not group_directory.is_dir():
             raise VerificationError(f"configured signer group {group!r} has no public-key directory")
-        public_key_files.extend(
-            source for source in sorted(group_directory.glob("*.asc")) if source.is_file()
+        files.extend(source for source in sorted(group_directory.glob("*.asc")) if source.is_file())
+    if not files:
+        raise VerificationError("the configured signer groups contain no ASCII-armored public keys")
+    return signer_groups, files
+
+
+def import_public_keys(files: list[Path], gpg_env: dict[str, str]) -> set[str]:
+    """Import public-key files and return every primary fingerprint in the keyring."""
+    for key_file in files:
+        result = run_command(
+            "gpg", "--batch", "--no-tty", "--no-options", "--no-autostart",
+            "--no-auto-key-retrieve", "--no-auto-key-import", "--import", str(key_file),
+            env=gpg_env,
+            check=False,
         )
-    if not public_key_files:
+        if result.returncode:
+            raise VerificationError(
+                f"cannot import GPG public key {key_file.name}: {result.stderr.strip()}"
+            )
+
+    listing = run_command(
+        "gpg", "--batch", "--no-options", "--with-colons", "--list-keys", env=gpg_env
+    ).stdout
+    return {
+        primary.fingerprint
+        for primary in parse_gpg_key_listing(Path("imported GPG public keys"), listing)
+    }
+
+
+def index_key_files(files: list[Path], *, skip_unreadable: bool = False) -> KeyIndex:
+    """Index each key file's primary and subkey fingerprints and long key IDs."""
+    index: KeyIndex = {}
+    for source in files:
+        try:
+            primary_keys = parse_public_key_files([source])[source]
+        except VerificationError:
+            if skip_unreadable:
+                continue
+            raise
+        key_file = source.relative_to(ACTION_DIRECTORY).as_posix()
+        for primary in primary_keys:
+            for key in (primary, *primary.subkeys):
+                index[key.fingerprint] = (primary.fingerprint, key_file)
+                index[key.fingerprint[-16:]] = (primary.fingerprint, key_file)
+    return index
+
+
+def introduced_commits(base_sha: str, head_sha: str) -> list[str]:
+    """List the commits on head that are not on base, newest first."""
+    merge_base = run_command("git", "merge-base", base_sha, head_sha, check=False)
+    if merge_base.returncode:
+        raise VerificationError(f"base {base_sha} and head {head_sha} have no merge base")
+    return run_command(
+        "git", "rev-list", "--topo-order", f"{merge_base.stdout.strip()}..{head_sha}"
+    ).stdout.splitlines()
+
+
+def check_github_merge(commit: str) -> str:
+    """Describe why a GitHub web-flow signature is not acceptable, or return ""."""
+    parents = run_command("git", "show", "-s", "--format=%P", commit).stdout.split()
+    if len(parents) != 2:
+        return "GitHub-signed commit is not a two-parent merge"
+    expected = run_command(
+        "git", "merge-tree", "--write-tree", "--no-messages", *parents, check=False
+    )
+    if expected.returncode:
+        return "GitHub-signed merge is not reproducible as a clean merge"
+    actual_tree = run_command("git", "show", "-s", "--format=%T", commit).stdout.strip()
+    if expected.stdout.strip() != actual_tree:
+        return "GitHub-signed merge tree contains changes beyond the clean parent merge"
+    return ""
+
+
+def describe_missing_signature(commit: str) -> str:
+    """Explain a commit for which GnuPG reported nothing: unsigned, or not an OpenPGP signature."""
+    header = run_command("git", "cat-file", "commit", commit).stdout.split("\n\n", 1)[0]
+    signature = next(
+        (line for line in header.splitlines() if line.startswith(("gpgsig ", "gpgsig-sha256 "))),
+        None,
+    )
+    if signature is None:
+        return "commit is not signed"
+    if "BEGIN SSH SIGNATURE" in signature:
+        return "signed with an SSH key; only GPG signatures are accepted"
+    if "BEGIN SIGNED MESSAGE" in signature:
+        return "signed with an X.509 certificate; only GPG signatures are accepted"
+    return "signature could not be verified"
+
+
+def signing_key(statuses: list[list[str]]) -> str:
+    """Return the most precise signing-key identifier GnuPG reported, or ""."""
+    for code, *args in statuses:
+        if code == "VALIDSIG" and args:
+            return args[-1]  # primary-key fingerprint
+    for code, *args in statuses:
+        if code == "ERRSIG" and len(args) >= 7 and FINGERPRINT.fullmatch(args[6]):
+            return args[6]  # issuer fingerprint, when the signature carries one
+    for code, *args in statuses:
+        if code in KEY_ID_STATUSES and args:
+            return args[0]  # long key ID
+    return ""
+
+
+def verify_commit_signature(
+    commit: str,
+    gpg_env: dict[str, str],
+    allowed_primary_keys: set[str],
+    key_index: KeyIndex,
+    signer_groups: tuple[str, ...],
+) -> CommitResult:
+    """Verify one commit and describe its signing key and any problem."""
+    completed = run_command("git", "verify-commit", "--raw", commit, env=gpg_env, check=False)
+    statuses = [
+        line.split()[1:]
+        for line in (completed.stdout + completed.stderr).splitlines()
+        if line.startswith("[GNUPG:] ") and len(line.split()) > 1
+    ]
+    key = signing_key(statuses)
+    primary, key_file = key_index.get(key, (key, ""))
+    result = CommitResult(commit, primary, key_file)
+    not_allowed = f"signing key is not in an allowed signer group (allowed: {', '.join(signer_groups)})"
+
+    codes = {status[0] for status in statuses}
+    if not statuses:
+        result.problem = describe_missing_signature(commit)
+    elif bad := next((code for code in BAD_GPG_STATUSES if code in codes), None):
+        # Other groups' keys are not imported, so GnuPG reports them as NO_PUBKEY;
+        # a key file tells them apart from unknown keys.
+        result.problem = not_allowed if bad == "NO_PUBKEY" and key_file else BAD_GPG_STATUSES[bad]
+    elif completed.returncode:
+        result.problem = "signature could not be verified"
+    elif sum(status[0] == "VALIDSIG" for status in statuses) != 1:
+        result.problem = "GPG did not report exactly one valid signature"
+    elif primary in GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS:
+        result.problem = check_github_merge(commit)
+    elif primary not in allowed_primary_keys:
+        result.problem = not_allowed
+    return result
+
+
+def escape_table_pipes(text: str) -> str:
+    """Escape "|" so text cannot end a Markdown table cell."""
+    return text.replace("|", "\\|")
+
+
+def markdown_cell(text: str) -> str:
+    """Show a value as inline code in a Markdown table cell, or a dash when empty."""
+    return f"`{escape_table_pipes(text).replace('`', '')}`" if text else "—"
+
+
+def commit_link(commit: str) -> str:
+    """Link a commit to its page on GitHub when the run's repository is known."""
+    server = os.environ.get("GITHUB_SERVER_URL")
+    repository = os.environ.get("GITHUB_REPOSITORY")
+    if not server or not repository:
+        return markdown_cell(commit[:12])
+    return f"[{markdown_cell(commit[:12])}]({server}/{repository}/commit/{commit})"
+
+
+def write_step_summary(markdown: str) -> None:
+    """Append Markdown to the job summary, when running in GitHub Actions."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as summary:
+            summary.write(markdown)
+
+
+def summary_table(results: list[CommitResult], signer_groups: tuple[str, ...]) -> str:
+    """Render every commit as a table row, failed commits first."""
+    failed = sum(bool(result.problem) for result in results)
+    lines = [
+        SUMMARY_TITLE,
+        "",
+        f"❌ {failed} of {len(results)} commit(s) failed verification."
+        if failed
+        else f"✅ All {len(results)} commit(s) verified.",
+        "",
+        f"Allowed signer groups: {', '.join(markdown_cell(group) for group in signer_groups)}",
+        "",
+        "| | Commit | Signing key | Key file | Problem |",
+        "|---|---|---|---|---|",
+    ]
+    for result in sorted(results, key=lambda result: not result.problem):
+        lines.append(
+            f"| {'❌' if result.problem else '✅'} | {commit_link(result.commit)} "
+            f"| {markdown_cell(result.key)} | {markdown_cell(result.key_file)} "
+            f"| {escape_table_pipes(result.problem)} |"
+        )
+    return "\n".join(lines) + "\n\n"
+
+
+def main() -> None:
+    """Verify every commit the pull request introduces against the configured signers."""
+    # Remove the token from the environment so no git or gpg subprocess inherits it.
+    token = os.environ.pop("GITHUB_TOKEN", "")
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    # Merge-queue commits are created by GitHub, not by a trusted signer.
+    if event == "merge_group":
         raise VerificationError(
-            "the configured signer groups contain no ASCII-armored public keys"
+            f"the {event} event is not supported; "
+            "commit signatures are verified only on pull requests"
         )
+    base_sha = resolve_commit("BASE_SHA")
+    head_sha = resolve_commit("HEAD_SHA")
+    signer_groups, public_key_files = load_signer_key_files(token)
 
     with tempfile.TemporaryDirectory(prefix="commit-signature-verification-") as temporary:
         gpg_home = Path(temporary) / "gnupg"
@@ -177,50 +280,48 @@ def main() -> None:
             raise VerificationError(
                 "GitHub web-flow keys must not be configured as contributor signers"
             )
-
-        github_key_file = GITHUB_WEB_FLOW_KEY_FILE
-        all_primary_keys = import_public_keys([github_key_file], gpg_env)
+        all_primary_keys = import_public_keys([GITHUB_WEB_FLOW_KEY_FILE], gpg_env)
         if all_primary_keys != allowed_primary_keys | GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS:
             raise VerificationError(
-                f"{github_key_file}: GitHub web-flow key fingerprints do not match the pinned policy"
+                f"{GITHUB_WEB_FLOW_KEY_FILE}: GitHub web-flow key fingerprints do not match the pinned policy"
             )
-        key_files = key_files_by_fingerprint([*public_key_files, github_key_file])
-
-        merge_base = run_command(
-            "git", "merge-base", base_sha, head_sha, check=False
+        # Keys of other groups are only used to name the signer of a rejected commit.
+        other_key_files = sorted(
+            set(TEAM_KEYS_DIRECTORY.glob("*/*.asc")) - set(public_key_files)
         )
-        if merge_base.returncode:
-            raise VerificationError(
-                f"base {base_sha} and head {head_sha} have no merge base"
-            )
-        commits = run_command(
-            "git",
-            "rev-list",
-            "--topo-order",
-            f"{merge_base.stdout.strip()}..{head_sha}",
-        ).stdout.splitlines()
+        key_index = index_key_files(other_key_files, skip_unreadable=True) | index_key_files(
+            [*public_key_files, GITHUB_WEB_FLOW_KEY_FILE]
+        )
+
+        commits = introduced_commits(base_sha, head_sha)
         if not commits:
             print("No commits introduced by this range.")
+            write_step_summary(f"{SUMMARY_TITLE}\n\nNo commits introduced by this pull request.\n\n")
             return
 
-        errors: list[str] = []
+        results: list[CommitResult] = []
         for commit in commits:
-            try:
-                primary_fingerprint = verify_commit_signature(
-                    commit, gpg_env, allowed_primary_keys
-                )
-            except VerificationError as error:
-                errors.append(str(error))
-                continue
-            print(f"{commit}  {primary_fingerprint}  {key_files[primary_fingerprint]}")
-
-        if errors:
-            for error in errors:
-                print(f"::error::{error}", file=sys.stderr)
-            raise VerificationError(
-                f"{len(errors)} of {len(commits)} PR commit(s) violate the signer policy"
+            result = verify_commit_signature(
+                commit, gpg_env, allowed_primary_keys, key_index, signer_groups
             )
-        print(f"Verified {len(commits)} PR commit(s).")
+            results.append(result)
+            if result.problem:
+                print(
+                    f"::error::{commit}  {result.key or '-'}  {result.key_file or '-'}  "
+                    f"{result.problem}"
+                )
+            else:
+                print(f"{commit}  {result.key}  {result.key_file}")
+
+    write_step_summary(summary_table(results, signer_groups))
+    failed = sum(bool(result.problem) for result in results)
+    if failed:
+        print(
+            f"::error::{failed} of {len(commits)} PR commit(s) violate the signer policy",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    print(f"Verified {len(commits)} PR commit(s).")
 
 
 if __name__ == "__main__":
@@ -228,4 +329,5 @@ if __name__ == "__main__":
         main()
     except VerificationError as error:
         print(f"::error::{error}", file=sys.stderr)
+        write_step_summary(f"{SUMMARY_TITLE}\n\n❌ {error}\n\n")
         raise SystemExit(1)

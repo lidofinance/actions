@@ -7,11 +7,11 @@ import urllib.parse
 import urllib.request
 
 from .commands import VerificationError
+from .paths import SIGNER_GROUP
 
 
 REQUEST_TIMEOUT_SECONDS = 30
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-SIGNER_GROUP = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
@@ -51,7 +51,7 @@ def fetch_custom_property_values(api_url: str, repository: str, token: str) -> o
         raise VerificationError(
             f"cannot read custom properties of {repository}: HTTP {error.code} {error.reason}"
         ) from error
-    except (urllib.error.URLError, TimeoutError, OSError) as error:
+    except OSError as error:  # includes URLError and timeouts
         raise VerificationError(f"cannot read custom properties of {repository}: {error}") from error
     try:
         return json.loads(body)

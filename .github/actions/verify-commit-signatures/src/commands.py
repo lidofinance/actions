@@ -1,5 +1,6 @@
 """Safe subprocess execution for the verification scripts."""
 
+import os
 import subprocess
 
 
@@ -35,3 +36,13 @@ def run_command(*args: str, env: dict[str, str] | None = None,
         output = (completed.stdout + completed.stderr).strip()
         raise VerificationError(f"{' '.join(args)} failed{': ' + output if output else ''}")
     return completed
+
+
+def resolve_commit(variable: str) -> str:
+    """Resolve the commit named by a required environment variable to its full SHA."""
+    value = os.environ.get(variable, "")
+    if not value:
+        raise VerificationError(f"{variable} is required")
+    return run_command(
+        "git", "rev-parse", "--verify", "--end-of-options", f"{value}^{{commit}}"
+    ).stdout.strip()
