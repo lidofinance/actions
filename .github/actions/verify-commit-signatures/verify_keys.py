@@ -20,7 +20,8 @@ from src.paths import TEAM_KEYS_DIRECTORY
 
 
 EDDSA_ALGORITHM = 22
-MAX_SIGNING_SUBKEY_LIFETIME_SECONDS = 366 * 24 * 60 * 60
+MAX_SIGNING_SUBKEY_LIFETIME_YEARS = 5
+MAX_SIGNING_SUBKEY_LIFETIME_SECONDS = MAX_SIGNING_SUBKEY_LIFETIME_YEARS * 366 * 24 * 60 * 60
 ROTATION_WINDOW_SECONDS = 30 * 24 * 60 * 60
 UNUSABLE_VALIDITIES = {"d", "e", "i", "r"}
 # Keys introduced by a pull request must use only addresses at this domain.
@@ -168,13 +169,13 @@ def check_current_key_file(
                 )
             )
         # Measure from now, not from creation: extending a subkey's expiry by up
-        # to a year at a time is the expected rotation practice.
+        # to the limit at a time is the expected rotation practice.
         elif subkey.expires - now > MAX_SIGNING_SUBKEY_LIFETIME_SECONDS:
             findings.append(
                 Finding(
                     "error",
                     f"{entry.identity}: signing subkey {subkey.fingerprint} is valid for more than "
-                    f"one year from now (expires {format_utc_date(subkey.expires)})",
+                    f"{MAX_SIGNING_SUBKEY_LIFETIME_YEARS} years from now (expires {format_utc_date(subkey.expires)})",
                 )
             )
     active = active_signing_subkeys(entry)

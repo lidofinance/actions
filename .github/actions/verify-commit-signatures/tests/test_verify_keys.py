@@ -156,7 +156,7 @@ class VerifyKeysTest(unittest.TestCase):
         self.assertEqual(scanned, [policy.TEAM_KEYS_DIRECTORY.resolve()])
 
     def test_extended_subkey_is_measured_from_now(self) -> None:
-        """Accept an old subkey whose expiry was extended to within a year from now."""
+        """Accept an old subkey whose expiry was extended to within the limit from now."""
         now = 10_000_000
         year = 366 * 24 * 60 * 60
         entry = self.build_entry(
@@ -167,23 +167,35 @@ class VerifyKeysTest(unittest.TestCase):
             ),
         )
         messages = "\n".join(finding.message for finding in policy.check_current_key_file(entry, now, set()))
-        self.assertNotIn("more than one year", messages)
+        self.assertNotIn("years from now", messages)
 
-    def test_subkey_valid_beyond_one_year_from_now_is_rejected(self) -> None:
-        """Reject a signing subkey that stays valid for more than a year from now."""
+    def test_subkey_valid_within_five_years_from_now_is_accepted(self) -> None:
+        """Accept a signing subkey that expires exactly at the five-year limit."""
         now = 10_000_000
-        year = 366 * 24 * 60 * 60
         entry = self.build_entry(
             "devops/long-lived",
             self.build_primary_key(
-                self.build_signing_subkey("B" * 40, now, now + year + 1),
+                self.build_signing_subkey("B" * 40, now, now + policy.MAX_SIGNING_SUBKEY_LIFETIME_SECONDS),
+                self.build_signing_subkey("C" * 40, now, now + 4 * 366 * 24 * 60 * 60),
+            ),
+        )
+        messages = "\n".join(finding.message for finding in policy.check_current_key_file(entry, now, set()))
+        self.assertNotIn("years from now", messages)
+
+    def test_subkey_valid_beyond_five_years_from_now_is_rejected(self) -> None:
+        """Reject a signing subkey that stays valid for more than five years from now."""
+        now = 10_000_000
+        entry = self.build_entry(
+            "devops/long-lived",
+            self.build_primary_key(
+                self.build_signing_subkey("B" * 40, now, now + policy.MAX_SIGNING_SUBKEY_LIFETIME_SECONDS + 1),
                 self.build_signing_subkey("C" * 40, now, now + 200 * 24 * 60 * 60),
             ),
         )
         findings = policy.check_current_key_file(entry, now, set())
         self.assertIn(
             "error",
-            [finding.level for finding in findings if "more than one year from now" in finding.message],
+            [finding.level for finding in findings if "is valid for more than 5 years from now" in finding.message],
         )
 
     def build_key(self, fingerprint: str, uids: set[str], *subkeys: object) -> gpg.PrimaryKey:
@@ -201,7 +213,7 @@ class VerifyKeysTest(unittest.TestCase):
         """Do not apply expiry rules to a subkey that can no longer sign."""
         now = 10_000_000
         year = 366 * 24 * 60 * 60
-        revoked = self.build_signing_subkey("B" * 40, now - year, now + 5 * year)
+        revoked = self.build_signing_subkey("B" * 40, now - year, now + 10 * year)
         revoked.validity = "r"
         no_expiry_revoked = self.build_signing_subkey("C" * 40, now - year, None)
         no_expiry_revoked.validity = "r"
@@ -359,13 +371,13 @@ class VerifyKeysTest(unittest.TestCase):
         year = 366 * 24 * 60 * 60
         old_primary, old_subkeys = self.build_long_lived_rotation(now)
         new_primary, new_subkeys = self.build_long_lived_rotation(now)
-        new_subkeys[0].expires = now + 2 * year
+        new_subkeys[0].expires = now + policy.MAX_SIGNING_SUBKEY_LIFETIME_SECONDS + year
         before = {"devops/amarao": policy.ContributorKeyFile("devops/amarao", {old_primary.fingerprint: old_primary}, set(old_primary.uids), old_subkeys)}
         after = {"devops/amarao": policy.ContributorKeyFile("devops/amarao", {new_primary.fingerprint: new_primary}, set(new_primary.uids), new_subkeys)}
         findings = policy.collect_policy_findings(before, after, now)
         errors = self.errors(findings)
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("is valid for more than one year from now", errors[0])
+        self.assertIn("is valid for more than 5 years from now", errors[0])
         self.assertIn(
             "rotation has more than two active signing subkeys beyond 30 days (already present",
             "\n".join(finding.message for finding in findings),

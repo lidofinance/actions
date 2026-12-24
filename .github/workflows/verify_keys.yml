@@ -5,8 +5,6 @@ on:
     paths:
       - .github/actions/verify-commit-signatures/**
       - .github/workflows/verify_keys.yml
-  schedule:
-    - cron: '17 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -34,7 +32,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Detect base checker
+        id: base
+        run: |
+          # The base commit runs the checker unless it predates the teams/ key
+          # layout and the KEY_ROOT input (only the pull request that adds them).
+          if [ -f verifier/.github/actions/verify-commit-signatures/src/paths.py ]; then
+            echo "layout=teams" >> "$GITHUB_OUTPUT"
+          else
+            echo "layout=legacy" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Verify keys
+        if: steps.base.outputs.layout == 'teams'
         working-directory: candidate
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -42,33 +52,41 @@ jobs:
           REPORT: ${{ runner.temp }}/verify_keys.md
         run: |
           set -o pipefail
-          if [ -f ../verifier/.github/actions/verify-commit-signatures/src/paths.py ]; then
-            python3 ../verifier/.github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
-          else
-            # The base revision predates the teams/ layout and KEY_ROOT input.
-            # Put candidate keys in that revision's key directory, then run its checker.
-            python3 - <<'PY'
-          import os
-          import shutil
-          from pathlib import Path
+          python3 ../verifier/.github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
 
-          legacy_root = Path('../verifier/.github/actions/verify-commit-signatures/trusted-gpg-keys')
-          candidate_root = Path(os.environ['KEY_ROOT'])
-          for group in legacy_root.iterdir():
-              if group.is_dir():
-                  shutil.rmtree(group)
-          for group in candidate_root.iterdir():
-              if group.is_dir():
-                  shutil.copytree(group, legacy_root / group.name, symlinks=True)
-          PY
-            (cd ../verifier && python3 .github/actions/verify-commit-signatures/verify_keys.py) | tee "$REPORT"
-            # The base checker validates continuity with the old key layout.
-            # Also gate this migration on the candidate's current-state policy.
-            printf '\n' | tee -a "$REPORT"
-            python3 .github/actions/verify-commit-signatures/verify_keys.py \
-              | sed '1s/^## Verify keys$/## Verify keys: candidate key policy/' \
-              | tee -a "$REPORT"
-          fi
+      # Bootstrap for the pull request that introduces the teams/ layout. Remove
+      # both bootstrap steps once that layout is on the default branch.
+      - name: Verify keys with the base checker (bootstrap)
+        if: steps.base.outputs.layout == 'legacy'
+        working-directory: verifier
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CANDIDATE_KEYS: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
+          REPORT: ${{ runner.temp }}/verify_keys.md
+        run: |
+          set -o pipefail
+          # The base checker only reads trusted-gpg-keys/<team>/ next to itself:
+          # replace its team directories with the candidate's.
+          legacy_root=.github/actions/verify-commit-signatures/trusted-gpg-keys
+          find "$legacy_root" -mindepth 1 -maxdepth 1 -type d -exec rm -rf -- {} +
+          cp -R -- "$CANDIDATE_KEYS"/. "$legacy_root"/
+          python3 .github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
+
+      - name: Verify candidate key policy (bootstrap)
+        if: steps.base.outputs.layout == 'legacy'
+        working-directory: candidate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          KEY_ROOT: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
+          REPORT: ${{ runner.temp }}/verify_keys.md
+        run: |
+          set -o pipefail
+          # The base checker predates the current rules; also apply them.
+          # This runs the pull request's own checker, so it can only add failures.
+          printf '\n' >> "$REPORT"
+          python3 .github/actions/verify-commit-signatures/verify_keys.py \
+            | sed '1s/^## Verify keys$/## Verify keys: candidate key policy/' \
+            | tee -a "$REPORT"
 
       - name: Publish job summary
         if: always()
@@ -84,7 +102,7 @@ jobs:
           fi
 
   audit:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     name: Audit current keys
     runs-on: ubuntu-24.04
     timeout-minutes: 5

@@ -13,6 +13,9 @@ from src.paths import GITHUB_WEB_FLOW_KEY_FILE, TEAM_KEYS_DIRECTORY
 from src.properties import fetch_custom_property_values, parse_signer_groups
 
 
+# Merge-queue commits are created by GitHub, not by a trusted signer.
+UNSUPPORTED_EVENTS = frozenset({"merge_group"})
+
 BAD_GPG_STATUSES = (
     "BADSIG",
     "ERRSIG",
@@ -82,12 +85,7 @@ def verify_commit_signature(
     if primary in GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS:
         parents = run_command("git", "show", "-s", "--format=%P", commit).stdout.split()
         if len(parents) != 2:
-            hint = ""
-            if os.environ.get("GITHUB_EVENT_NAME") == "merge_group":
-                hint = "; configure the merge queue to use the 'Merge commit' method"
-            raise VerificationError(
-                f"{commit}: GitHub-signed commit is not a two-parent merge{hint}"
-            )
+            raise VerificationError(f"{commit}: GitHub-signed commit is not a two-parent merge")
         expected = run_command(
             "git", "merge-tree", "--write-tree", "--no-messages", *parents, check=False
         )
@@ -109,6 +107,11 @@ def main() -> None:
     """Read GitHub Action inputs and execute PR commit verification."""
     # Remove the token from the environment so no git or gpg subprocess inherits it.
     token = os.environ.pop("GITHUB_TOKEN", "")
+    if os.environ.get("GITHUB_EVENT_NAME") in UNSUPPORTED_EVENTS:
+        raise VerificationError(
+            f"the {os.environ['GITHUB_EVENT_NAME']} event is not supported; "
+            "commit signatures are verified only on pull requests"
+        )
     base_sha = os.environ.get("BASE_SHA", "")
     if not base_sha:
         raise VerificationError("BASE_SHA is required")

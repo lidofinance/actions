@@ -1,6 +1,6 @@
 # Verify commit signatures
 
-Organization-wide rulesets run this action for configured repositories, on pull requests and in the merge queue. It verifies every commit introduced by the pull request or merge group against the repository's authorized signer groups.
+Organization-wide rulesets run this action for configured repositories on pull requests. It verifies every commit introduced by the pull request against the repository's authorized signer groups.
 
 ## Manage the policy
 
@@ -38,7 +38,7 @@ Only `teams/` holds signer groups, so a `valid-signatures` value can never selec
 `verify_keys.py` checks the trusted keys in two modes, set by `KEY_POLICY_MODE`:
 
 - `pull_request` (default, the **Verify keys** PR check): only problems the pull request introduces block it. Keys it adds must have an active signing subkey and use only `@lido.fi` addresses. Problems a key already had before the pull request, including expiry, are warnings.
-- `audit` (the daily scheduled job): every current problem is an error, so the audit fails until the keys are fixed.
+- `audit` (the **Audit current keys** job, started manually with *Run workflow*): every current problem is an error, so the audit fails until the keys are fixed.
 
 ## Permissions
 
@@ -46,7 +46,7 @@ The workflow needs only `contents: read`. Reading custom properties needs metada
 
 ## Merge queue
 
-The workflow also runs on `merge_group` events. GitHub's key is accepted only for clean two-parent merges, so the merge queue must use the **Merge commit** method. With squash or rebase, GitHub creates single-parent commits that no contributor signed, and verification fails.
+Merge queues are not supported. The workflow still triggers on `merge_group` events, but only to fail at once, so a required check never leaves the queue waiting. Don't enable a merge queue on repositories that require this check.
 
 ## Tests
 

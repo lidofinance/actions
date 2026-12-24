@@ -328,28 +328,13 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
             "must be an HTTPS URL", GITHUB_API_URL="http://api.example.invalid"
         )
 
-    def test_merge_queue_squash_commit_gets_merge_method_hint(self) -> None:
-        """Explain how to configure a merge queue that produces GitHub-signed squash commits."""
-        self.create_commit("Queue squash", signer=self.github_fingerprint, change="squash\n")
+    def test_merge_group_event_is_rejected(self) -> None:
+        """Fail on merge-queue runs, which are not supported, before reading anything."""
+        self.create_commit("Trusted change", change="trusted\n")
         self.assert_verification_rejected_with(
-            "configure the merge queue to use the 'Merge commit' method",
-            GITHUB_EVENT_NAME="merge_group",
+            "the merge_group event is not supported", GITHUB_EVENT_NAME="merge_group"
         )
-
-    def test_merge_queue_merge_commits_are_accepted(self) -> None:
-        """Accept a merge group built from GitHub-signed clean merges of trusted PR commits."""
-        self.run_fixture_git("checkout", "-qb", "first-pr")
-        first = self.create_commit("First PR", change="first\n")
-        self.run_fixture_git("checkout", "-q", "master")
-        self.run_fixture_git("checkout", "-qb", "second-pr")
-        (self.repo / "second").write_text("second\n", encoding="utf-8")
-        second = self.create_commit("Second PR")
-        self.run_fixture_git("checkout", "-q", "master")
-        self.run_fixture_git("checkout", "-qb", "gh-readonly-queue/master/pr-2")
-        self.run_fixture_git("merge", "--no-ff", f"-S{self.github_fingerprint}", "-qm", "Merge PR 1", first)
-        self.run_fixture_git("merge", "--no-ff", f"-S{self.github_fingerprint}", "-qm", "Merge PR 2", second)
-        result = self.run_verifier(GITHUB_EVENT_NAME="merge_group")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(CustomPropertyApi.requests, [])
 
     def test_token_is_not_forwarded_on_redirect(self) -> None:
         """Send the token only to the properties URL, never to a redirect target."""
@@ -383,14 +368,6 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         result = self.run_verifier(PATH=f"{wrappers}{os.pathsep}{os.environ['PATH']}")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(leaks.exists(), leaks.read_text() if leaks.exists() else "")
-
-    def test_pull_request_squash_commit_has_no_merge_queue_hint(self) -> None:
-        """Show the merge-queue hint only for merge_group runs."""
-        self.create_commit("GitHub web edit", signer=self.github_fingerprint, change="web edit\n")
-        result = self.run_verifier()
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("GitHub-signed commit is not a two-parent merge", result.stderr)
-        self.assertNotIn("merge queue", result.stdout + result.stderr)
 
     def assert_verification_rejected_with(self, expected: str, **overrides: str) -> None:
         """Assert failure with environment overrides and the expected explanation."""
