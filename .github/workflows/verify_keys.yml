@@ -39,23 +39,18 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           KEY_ROOT: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
-          REPORT: ${{ runner.temp }}/verify_keys.md
+          REPORT: ${{ runner.temp }}/verify_keys.out
+        # Temporary: a base checker that predates writing its own job summary prints
+        # only the report on stdout; publish that when the checker left the summary
+        # empty. Remove once no base branch has the older checker.
         run: |
           set -o pipefail
-          python3 ../verifier/.github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
-
-      - name: Publish job summary
-        if: always()
-        env:
-          REPORT: ${{ runner.temp }}/verify_keys.md
-        run: |
-          if [ -f "$REPORT" ]; then
+          status=0
+          python3 ../verifier/.github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT" || status=$?
+          if [ ! -s "$GITHUB_STEP_SUMMARY" ]; then
             cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo '## Verify keys' >> "$GITHUB_STEP_SUMMARY"
-            echo '' >> "$GITHUB_STEP_SUMMARY"
-            echo 'The checker terminated before producing a report.' >> "$GITHUB_STEP_SUMMARY"
           fi
+          exit "$status"
 
   audit:
     if: github.event_name == 'workflow_dispatch'
@@ -73,20 +68,4 @@ jobs:
           BASE_SHA: ${{ github.sha }}
           # Fail on every current key problem, including ones that only warn in pull requests.
           KEY_POLICY_MODE: audit
-          REPORT: ${{ runner.temp }}/verify_keys.md
-        run: |
-          set -o pipefail
-          python3 .github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT"
-
-      - name: Publish job summary
-        if: always()
-        env:
-          REPORT: ${{ runner.temp }}/verify_keys.md
-        run: |
-          if [ -f "$REPORT" ]; then
-            cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo '## Verify keys' >> "$GITHUB_STEP_SUMMARY"
-            echo '' >> "$GITHUB_STEP_SUMMARY"
-            echo 'The checker terminated before producing a report.' >> "$GITHUB_STEP_SUMMARY"
-          fi
+        run: python3 .github/actions/verify-commit-signatures/verify_keys.py

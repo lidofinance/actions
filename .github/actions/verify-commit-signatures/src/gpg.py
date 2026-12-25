@@ -100,18 +100,20 @@ def parse_gpg_key_listing(source: Path, output: str) -> list[PrimaryKey]:
     keys: list[PrimaryKey] = []
     pending: Key | None = None  # the key whose "fpr" record comes next
 
-    for line in output.splitlines():
+    # GnuPG escapes control bytes in UIDs, but not U+2028 or U+0085, which
+    # str.splitlines() would treat as line breaks.
+    for line in output.split("\n"):
         # Field 17 (index 16) holds the curve name of ECC keys.
         fields = (line.split(":") + [""] * 17)[:17]
         record = fields[0]
         if record in {"sec", "ssb"}:
-            raise VerificationError(f"{source}: must not contain private key material")
+            raise VerificationError(f"{source}: must not contain private key material", source)
         if record == "pub":
             pending = PrimaryKey(**key_fields(fields))
             keys.append(pending)
         elif record == "sub":
             if not keys:
-                raise VerificationError(f"{source}: found a subkey before a primary key")
+                raise VerificationError(f"{source}: found a subkey before a primary key", source)
             pending = Subkey(**key_fields(fields))
             keys[-1].subkeys.append(pending)
         elif record == "fpr" and pending is not None:
@@ -124,12 +126,12 @@ def parse_gpg_key_listing(source: Path, output: str) -> list[PrimaryKey]:
                 keys[-1].revoked_uids.add(uid)
 
     if not keys:
-        raise VerificationError(f"{source}: contains no public OpenPGP primary key")
+        raise VerificationError(f"{source}: contains no public OpenPGP primary key", source)
     for primary in keys:
         if not FINGERPRINT.fullmatch(primary.fingerprint):
-            raise VerificationError(f"{source}: primary key has no valid fingerprint")
+            raise VerificationError(f"{source}: primary key has no valid fingerprint", source)
         if any(not FINGERPRINT.fullmatch(subkey.fingerprint) for subkey in primary.subkeys):
-            raise VerificationError(f"{source}: subkey has no valid fingerprint")
+            raise VerificationError(f"{source}: subkey has no valid fingerprint", source)
     return keys
 
 
@@ -142,7 +144,8 @@ def find_public_key_files(key_root: Path) -> list[Path]:
             # repr() keeps a hostile file name from adding lines to the report.
             raise VerificationError(
                 f"{source.as_posix()!r}: public keys must be stored as teams/<signer-group>/<member>.asc, "
-                f"with <signer-group> matching {SIGNER_GROUP.pattern} and <member> matching {MEMBER.pattern}"
+                f"with <signer-group> matching {SIGNER_GROUP.pattern} and <member> matching {MEMBER.pattern}",
+                source,
             )
     if not files:
         raise VerificationError(f"{key_root}: contains no ASCII-armored public keys")
@@ -157,23 +160,24 @@ def parse_public_key_files(files: list[Path]) -> dict[Path, list[PrimaryKey]]:
         gpg_home.mkdir(mode=0o700)
         for source in files:
             try:
-                contents = source.read_text(encoding="ascii")
+                # Read bytes so the checks below see the same line endings as gpg.
+                contents = source.read_bytes().decode("ascii")
             except (OSError, UnicodeDecodeError) as error:
                 raise VerificationError(
-                    f"{source}: must contain only ASCII-armored public keys"
+                    f"{source}: must contain only ASCII-armored public keys", source
                 ) from error
             if any(marker in contents for marker in PRIVATE_KEY_MARKERS):
-                raise VerificationError(f"{source}: must not contain private key material")
+                raise VerificationError(f"{source}: must not contain private key material", source)
             blocks = PUBLIC_KEY_BLOCK.findall(contents)
             if not blocks or PUBLIC_KEY_BLOCK.sub("", contents).strip():
                 raise VerificationError(
-                    f"{source}: must contain only ASCII-armored public keys"
+                    f"{source}: must contain only ASCII-armored public keys", source
                 )
             result = run_command(
                 "gpg", "--batch", "--no-options", "--no-tty", "--homedir", str(gpg_home),
                 "--with-colons", "--show-keys", str(source), check=False,
             )
             if result.returncode:
-                raise VerificationError(f"cannot read public key {source}: {result.stderr.strip()}")
+                raise VerificationError(f"cannot read public key {source}: {result.stderr.strip()}", source)
             keys_by_file[source] = parse_gpg_key_listing(source, result.stdout)
     return keys_by_file

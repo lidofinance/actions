@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from pathlib import Path
 
 
 COMMAND_TIMEOUT_SECONDS = 300
@@ -10,19 +11,29 @@ COMMAND_TIMEOUT_SECONDS = 300
 class VerificationError(RuntimeError):
     """An error that should fail verification without a Python traceback."""
 
+    def __init__(self, message: str, *sources: Path) -> None:
+        super().__init__(message)
+        self.sources = sources  # the key files the error is about, if any
 
-def run_command(*args: str, env: dict[str, str] | None = None,
-                check: bool = True) -> subprocess.CompletedProcess[str]:
+
+def run_command(*args: str, env: dict[str, str] | None = None, check: bool = True,
+                errors: str = "strict") -> subprocess.CompletedProcess[str]:
     """Run a command and include useful output when it fails."""
     try:
-        completed = subprocess.run(
+        # Capture bytes and decode here: text mode would turn a bare "\r" into "\n".
+        captured = subprocess.run(
             args,
-            text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
             check=False,
             timeout=COMMAND_TIMEOUT_SECONDS,
+        )
+        completed = subprocess.CompletedProcess(
+            captured.args,
+            captured.returncode,
+            captured.stdout.decode("utf-8", errors),
+            captured.stderr.decode("utf-8", errors),
         )
     except subprocess.TimeoutExpired as error:
         raise VerificationError(
