@@ -25,6 +25,17 @@ TEST_TOKEN = "test-token"
 MISSING = object()
 
 
+def planted_signature(field: str, armor_label: str) -> str:
+    """Return a signature header whose block carries a planted GnuPG status line.
+
+    The planted line must never be read as GnuPG output.
+    """
+    return (
+        f"{field} -----BEGIN {armor_label}-----\n AAAA\n [GNUPG:] EXPKEYSIG 0123456789ABCDEF x\n"
+        f" -----END {armor_label}-----\n"
+    )
+
+
 class CustomPropertyApi(BaseHTTPRequestHandler):
     """Serve GET /repos/{owner}/{repo}/properties/values like the GitHub REST API."""
 
@@ -168,21 +179,8 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         self.run_fixture_git(*options, "commit", "--allow-empty", "-qm", message)
         return self.run_fixture_git("rev-parse", "HEAD").stdout.strip()
 
-    def create_commit_with_signature(self, armor_label: str) -> str:
-        """Create a commit whose gpgsig header holds a non-OpenPGP signature block; return its SHA.
-
-        The block carries a planted GnuPG status line, which must not be read as GnuPG output.
-        """
-        head = self.run_fixture_git("rev-parse", "HEAD").stdout.strip()
-        tree = self.run_fixture_git("rev-parse", "HEAD^{tree}").stdout.strip()
-        commit = (
-            f"tree {tree}\nparent {head}\n"
-            "author Fixture <fixture@example.invalid> 0 +0000\n"
-            "committer Fixture <fixture@example.invalid> 0 +0000\n"
-            f"gpgsig -----BEGIN {armor_label}-----\n AAAA\n [GNUPG:] EXPKEYSIG 0123456789ABCDEF x\n"
-            f" -----END {armor_label}-----\n"
-            "\nForeign signature\n"
-        )
+    def write_commit_object(self, commit: str) -> str:
+        """Store a raw commit object, point HEAD at it, and return its SHA."""
         written = subprocess.run(
             ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
             cwd=self.repo, input=commit, text=True, capture_output=True, check=True,
@@ -190,6 +188,17 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         sha = written.stdout.strip()
         self.run_fixture_git("update-ref", "HEAD", sha)
         return sha
+
+    def create_commit_with_signatures(self, *headers: str) -> str:
+        """Create a commit whose header ends with the given signature headers; return its SHA."""
+        head = self.run_fixture_git("rev-parse", "HEAD").stdout.strip()
+        tree = self.run_fixture_git("rev-parse", "HEAD^{tree}").stdout.strip()
+        return self.write_commit_object(
+            f"tree {tree}\nparent {head}\n"
+            "author Fixture <fixture@example.invalid> 0 +0000\n"
+            "committer Fixture <fixture@example.invalid> 0 +0000\n"
+            f"{''.join(headers)}\nForeign signature\n"
+        )
 
     def run_verifier(self, head: str | None = None, base: str | None = None, **overrides: str) -> subprocess.CompletedProcess[str]:
         """Run the action entrypoint for the fixture's selected commit range."""
@@ -275,22 +284,61 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
 
     def test_ssh_signature_is_reported_as_unsupported(self) -> None:
         """Name SSH signatures instead of reporting them as unverifiable."""
-        commit = self.create_commit_with_signature("SSH SIGNATURE")
+        commit = self.create_commit_with_signatures(planted_signature("gpgsig", "SSH SIGNATURE"))
         self.assert_verification_rejected(
             f"::error::{commit}  -  -  signed with an SSH key; only GPG signatures are accepted"
         )
 
     def test_x509_signature_is_reported_as_unsupported(self) -> None:
         """Name X.509 signatures even though gpgsm, where installed, prints GnuPG status lines."""
-        commit = self.create_commit_with_signature("SIGNED MESSAGE")
+        commit = self.create_commit_with_signatures(planted_signature("gpgsig", "SIGNED MESSAGE"))
         self.assert_verification_rejected(
             f"::error::{commit}  -  -  signed with an X.509 certificate; only GPG signatures are accepted"
         )
 
     def test_unknown_signature_format_is_rejected_before_gpg(self) -> None:
         """Reject a signature of unknown format without reading the error Git echoes it in."""
-        commit = self.create_commit_with_signature("FOO SIGNATURE")
+        commit = self.create_commit_with_signatures(planted_signature("gpgsig", "FOO SIGNATURE"))
         self.assert_verification_rejected(f"::error::{commit}  -  -  signature is not an OpenPGP signature")
+
+    def test_signature_header_is_found_only_at_line_feeds(self) -> None:
+        """Ignore a fake signature header that Python, but not Git, would split onto its own line."""
+        commit = self.create_commit_with_signatures(
+            "x-note \x1cgpgsig -----BEGIN PGP SIGNATURE-----\n",
+            planted_signature("gpgsig", "FOO SIGNATURE"),
+        )
+        self.assert_verification_rejected(f"::error::{commit}  -  -  signature is not an OpenPGP signature")
+
+    def test_only_the_signature_header_of_the_object_format_is_checked(self) -> None:
+        """Check the gpgsig header Git verifies in a SHA-1 repository, not an earlier gpgsig-sha256 one."""
+        commit = self.create_commit_with_signatures(
+            planted_signature("gpgsig-sha256", "PGP SIGNATURE"),
+            planted_signature("gpgsig", "FOO SIGNATURE"),
+        )
+        self.assert_verification_rejected(f"::error::{commit}  -  -  signature is not an OpenPGP signature")
+
+    def test_signature_header_of_another_object_format_is_ignored(self) -> None:
+        """Accept a GPG-signed commit that also carries a foreign gpgsig-sha256 header, which SHA-1 Git skips."""
+        signed = self.run_fixture_git("cat-file", "commit", self.create_commit("Trusted change", change="trusted\n")).stdout
+        foreign = planted_signature("gpgsig-sha256", "FOO SIGNATURE")
+        commit = self.write_commit_object(signed.replace("\ngpgsig ", f"\n{foreign}gpgsig ", 1))
+        result = self.run_verifier()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            f"\n{commit}  {self.trusted_fingerprint}  trusted-gpg-keys/teams/webexp/trusted.asc\n",
+            result.stdout,
+        )
+
+    def test_signed_commit_with_latin1_message_is_accepted(self) -> None:
+        """Verify a signed commit whose message Git stores in ISO-8859-1, not UTF-8."""
+        message = self.root / "message.txt"
+        message.write_bytes(b"Caf\xe9 change\n")
+        self.run_fixture_git(
+            "-c", "i18n.commitEncoding=ISO-8859-1", "-c", "commit.gpgsign=true",
+            "commit", "--allow-empty", "-q", "-F", str(message),
+        )
+        result = self.run_verifier()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_expired_signing_key_is_reported(self) -> None:
         """Name the expired key and its file when the signing key has expired."""
@@ -529,7 +577,7 @@ class SignatureStatusTest(unittest.TestCase):
         with patch.object(verifier, "unsupported_signature", return_value=""), \
                 patch.object(verifier, "run_command", return_value=completed):
             return verifier.verify_commit_signature(
-                "c" * 40, {}, {self.PRIMARY}, key_index, ("webexp",)
+                "c" * 40, {}, {self.PRIMARY}, key_index, ("webexp",), "gpgsig"
             )
 
     def test_revoked_key(self) -> None:

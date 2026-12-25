@@ -100,7 +100,9 @@ def parse_gpg_key_listing(source: Path, output: str) -> list[PrimaryKey]:
     keys: list[PrimaryKey] = []
     pending: Key | None = None  # the key whose "fpr" record comes next
 
-    for line in output.splitlines():
+    # GnuPG escapes control bytes in UIDs, but not U+2028 or U+0085, which
+    # str.splitlines() would treat as line breaks.
+    for line in output.split("\n"):
         # Field 17 (index 16) holds the curve name of ECC keys.
         fields = (line.split(":") + [""] * 17)[:17]
         record = fields[0]

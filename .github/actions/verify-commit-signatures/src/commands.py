@@ -16,13 +16,14 @@ class VerificationError(RuntimeError):
         self.sources = sources  # the key files the error is about, if any
 
 
-def run_command(*args: str, env: dict[str, str] | None = None,
-                check: bool = True) -> subprocess.CompletedProcess[str]:
+def run_command(*args: str, env: dict[str, str] | None = None, check: bool = True,
+                errors: str = "strict") -> subprocess.CompletedProcess[str]:
     """Run a command and include useful output when it fails."""
     try:
         completed = subprocess.run(
             args,
             text=True,
+            errors=errors,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,

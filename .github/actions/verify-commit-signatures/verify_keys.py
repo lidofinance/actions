@@ -67,6 +67,11 @@ class ContributorKeyFile:
 KeySnapshot = dict[str, ContributorKeyFile]
 
 
+def key_identity(relative_path: str) -> str:
+    """Name a key file by its path below the key root without ".asc": <group>/<member>."""
+    return relative_path.removesuffix(".asc")
+
+
 def is_active(key: Key, now: int) -> bool:
     """Report whether a key is neither retired nor expired."""
     return key.validity not in UNUSABLE_VALIDITIES and (key.expires is None or key.expires > now)
@@ -405,7 +410,7 @@ def build_key_snapshot(key_root: Path, now: int) -> KeySnapshot:
                     source,
                 )
 
-        identity = source.relative_to(key_root).with_suffix("").as_posix()
+        identity = key_identity(source.relative_to(key_root).as_posix())
         entries[identity] = ContributorKeyFile(
             identity=identity,
             keys={primary.fingerprint: primary for primary in primary_keys},
@@ -475,7 +480,7 @@ def changed_key_files(base_sha: str, relative_root: str) -> set[str]:
         return set()
     prefix = f"{relative_root}/"
     return {
-        path.removeprefix(prefix).removesuffix(".asc")
+        key_identity(path.removeprefix(prefix))
         for path in diff.stdout.split("\0")
         if path.startswith(prefix) and path.endswith(".asc")
     }
@@ -575,7 +580,7 @@ def main() -> int:
     except VerificationError as error:
         # An error about a key file the pull request changed is annotated on that file.
         identities = [
-            source.relative_to(key_root).with_suffix("").as_posix()
+            key_identity(source.relative_to(key_root).as_posix())
             for source in error.sources
             if source.is_relative_to(key_root)
         ]

@@ -28,6 +28,8 @@ BAD_GPG_STATUSES = {
 }
 # Status codes whose first argument is the key ID of the signing key.
 KEY_ID_STATUSES = ("ERRSIG", "NO_PUBKEY", "BADSIG", "EXPKEYSIG", "REVKEYSIG", "EXPSIG", "GOODSIG")
+# Git verifies only the signature header of the repository's object format.
+SIGNATURE_HEADER_FIELDS = {"sha1": "gpgsig", "sha256": "gpgsig-sha256"}
 OPENPGP_ARMOR_HEADERS = ("-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----")
 SUMMARY_TITLE = "## Verify commit signatures"
 
@@ -139,13 +141,22 @@ def check_github_merge(commit: str) -> str:
     return ""
 
 
-def unsupported_signature(commit: str) -> str:
+def signature_header_field() -> str:
+    """Return the commit header field that Git verifies in this repository's object format."""
+    object_format = run_command("git", "rev-parse", "--show-object-format").stdout.strip()
+    if object_format not in SIGNATURE_HEADER_FIELDS:
+        raise VerificationError(f"unsupported Git object format {object_format!r}")
+    return SIGNATURE_HEADER_FIELDS[object_format]
+
+
+def unsupported_signature(commit: str, field: str) -> str:
     """Explain why a commit has no OpenPGP signature to check, or return "" when it has one."""
-    header = run_command("git", "cat-file", "commit", commit).stdout.split("\n\n", 1)[0]
-    signature = next(
-        (line for line in header.splitlines() if line.startswith(("gpgsig ", "gpgsig-sha256 "))),
-        None,
-    )
+    # Names and the message may use any encoding; the signature armor is ASCII.
+    commit_object = run_command("git", "cat-file", "commit", commit, errors="replace").stdout
+    # Split lines only at "\n", as Git does: str.splitlines() also splits at
+    # characters such as U+2028, which would let an author name start a line.
+    header = commit_object.split("\n\n", 1)[0].split("\n")
+    signature = next((line for line in header if line.startswith(f"{field} ")), None)
     if signature is None:
         return "commit is not signed"
     # Only OpenPGP signatures may reach GnuPG status parsing: gpgsm prints status
@@ -181,14 +192,15 @@ def verify_commit_signature(
     allowed_primary_keys: set[str],
     key_index: KeyIndex,
     signer_groups: tuple[str, ...],
+    signature_field: str,
 ) -> CommitResult:
     """Verify one commit and describe its signing key and any problem."""
-    if problem := unsupported_signature(commit):
+    if problem := unsupported_signature(commit, signature_field):
         return CommitResult(commit, problem=problem)
     completed = run_command("git", "verify-commit", "--raw", commit, env=gpg_env, check=False)
     statuses = [
         line.split()[1:]
-        for line in (completed.stdout + completed.stderr).splitlines()
+        for line in (completed.stdout + completed.stderr).split("\n")
         if line.startswith("[GNUPG:] ") and len(line.split()) > 1
     ]
     key = signing_key(statuses)
@@ -299,10 +311,11 @@ def main() -> None:
             write_step_summary(f"{SUMMARY_TITLE}\n\nNo commits introduced by this pull request.\n\n")
             return
 
+        signature_field = signature_header_field()
         results: list[CommitResult] = []
         for commit in commits:
             result = verify_commit_signature(
-                commit, gpg_env, allowed_primary_keys, key_index, signer_groups
+                commit, gpg_env, allowed_primary_keys, key_index, signer_groups, signature_field
             )
             results.append(result)
             if result.problem:

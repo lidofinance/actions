@@ -237,6 +237,19 @@ class VerifyKeysTest(unittest.TestCase):
         )
 
     @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "git and gpg are required")
+    def test_misnamed_changed_key_file_is_annotated_on_that_file(self) -> None:
+        """Attach the file-name error for an added ".asc" dotfile to that file."""
+        self.enter_key_repository()
+        old = self.commit_new_key("Old Signer <old@lido.fi>", "keys/teams/devops/old.asc")
+        base = self.run_tool("git", "rev-parse", "HEAD").strip()
+        self.commit_key(old, "keys/teams/devops/.asc")
+
+        lines = self.run_policy_annotations(base)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("::error file=keys/teams/devops/.asc,line=1::"), lines)
+        self.assertIn("public keys must be stored as", lines[0])
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "git and gpg are required")
     def test_duplicate_export_is_annotated_on_the_changed_file(self) -> None:
         """Attach a key exported by two files to the file the pull request added."""
         self.enter_key_repository()
@@ -319,6 +332,20 @@ class VerifyKeysTest(unittest.TestCase):
         report = policy.render_report({"secops/eve": self.build_entry("secops/eve", primary)}, [])
         self.assertIn("| secops/eve | Eve ::warning::injected <eve@lido.fi> |", report)
         self.assertFalse([line for line in report.splitlines() if line.startswith("::")], report)
+
+    def test_gpg_listing_records_split_only_at_line_feeds(self) -> None:
+        """Keep a UID with Unicode line separators from adding records to the listing."""
+        injected = f"\u2028pub:u:255:22:1234:1:::u:::c::::::23::0:\u0085fpr:::::::::{'B' * 40}:"
+        # GnuPG escapes ":" in a UID, but leaves these separators as they are.
+        listed_uid = "Eve <eve@lido.fi>" + injected.replace(":", "\\x3a")
+        listing = (
+            "pub:u:255:22:1234:1:::u:::c::::::23::0:\n"
+            f"fpr:::::::::{'A' * 40}:\n"
+            f"uid:u::::1::0::{listed_uid}::::::::::0:\n"
+        )
+        keys = gpg.parse_gpg_key_listing(Path("eve.asc"), listing)
+        self.assertEqual([key.fingerprint for key in keys], ["A" * 40])
+        self.assertEqual(keys[0].uids, {"Eve <eve@lido.fi>" + injected})
 
     def test_primary_capabilities_ignore_whole_key_letters(self) -> None:
         """Read a primary key's own capabilities from lowercase letters only."""
@@ -422,6 +449,8 @@ class VerifyKeysTest(unittest.TestCase):
 
         with patch.dict(os.environ, {"KEY_ROOT": "", "GITHUB_STEP_SUMMARY": ""}), \
                 patch.object(policy, "resolve_commit", return_value="0" * 40), \
+                patch.object(policy, "repository_path", return_value="keys"), \
+                patch.object(policy, "changed_key_files", return_value=set()), \
                 patch.object(policy, "build_key_snapshot", side_effect=record), \
                 redirect_stdout(io.StringIO()):
             policy.main()
