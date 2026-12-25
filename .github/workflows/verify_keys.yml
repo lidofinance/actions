@@ -39,7 +39,18 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           KEY_ROOT: ${{ github.workspace }}/candidate/.github/actions/verify-commit-signatures/trusted-gpg-keys/teams
-        run: python3 ../verifier/.github/actions/verify-commit-signatures/verify_keys.py
+          REPORT: ${{ runner.temp }}/verify_keys.out
+        # Temporary: a base checker that predates writing its own job summary prints
+        # only the report on stdout; publish that when the checker left the summary
+        # empty. Remove once no base branch has the older checker.
+        run: |
+          set -o pipefail
+          status=0
+          python3 ../verifier/.github/actions/verify-commit-signatures/verify_keys.py | tee "$REPORT" || status=$?
+          if [ ! -s "$GITHUB_STEP_SUMMARY" ]; then
+            cat "$REPORT" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$status"
 
   audit:
     if: github.event_name == 'workflow_dispatch'
