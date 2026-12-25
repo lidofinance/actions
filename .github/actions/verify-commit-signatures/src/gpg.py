@@ -160,7 +160,8 @@ def parse_public_key_files(files: list[Path]) -> dict[Path, list[PrimaryKey]]:
         gpg_home.mkdir(mode=0o700)
         for source in files:
             try:
-                contents = source.read_text(encoding="ascii")
+                # Read bytes so the checks below see the same line endings as gpg.
+                contents = source.read_bytes().decode("ascii")
             except (OSError, UnicodeDecodeError) as error:
                 raise VerificationError(
                     f"{source}: must contain only ASCII-armored public keys", source

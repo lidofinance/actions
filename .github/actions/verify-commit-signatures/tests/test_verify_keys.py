@@ -405,10 +405,15 @@ class VerifyKeysTest(unittest.TestCase):
 
     def test_non_utf8_command_output_is_a_verification_error(self) -> None:
         """Report binary Git output without exposing a Python traceback."""
-        decode_error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid byte")
-        with patch.object(commands.subprocess, "run", side_effect=decode_error):
+        captured = subprocess.CompletedProcess([], 0, stdout=b"\xff", stderr=b"")
+        with patch.object(commands.subprocess, "run", return_value=captured):
             with self.assertRaisesRegex(VerificationError, "non-UTF-8 output"):
                 commands.run_command("git", "show", "HEAD:binary.asc")
+
+    def test_command_output_keeps_carriage_returns(self) -> None:
+        """Return command output with bare and CRLF carriage returns as the command wrote them."""
+        output = commands.run_command("printf", "a\\rb\\r\\nc").stdout
+        self.assertEqual(output, "a\rb\r\nc")
 
     def test_public_key_discovery_rejects_nested_path(self) -> None:
         """Reject nested exports instead of silently excluding them from policy checks."""

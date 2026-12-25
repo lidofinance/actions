@@ -309,6 +309,18 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         )
         self.assert_verification_rejected(f"::error::{commit}  -  -  signature is not an OpenPGP signature")
 
+    def test_signature_header_is_not_found_at_carriage_returns(self) -> None:
+        """Ignore a fake signature header after a bare carriage return, which Git does not split at."""
+        commit = self.create_commit_with_signatures(
+            "x-note text\rgpgsig -----BEGIN PGP SIGNATURE-----\n",
+            planted_signature("gpgsig", "FOO SIGNATURE"),
+        )
+        stored = subprocess.run(
+            ["git", "cat-file", "commit", commit], cwd=self.repo, capture_output=True, check=True,
+        ).stdout
+        self.assertIn(b"\nx-note text\rgpgsig -----BEGIN PGP SIGNATURE-----\n", stored)
+        self.assert_verification_rejected(f"::error::{commit}  -  -  signature is not an OpenPGP signature")
+
     def test_only_the_signature_header_of_the_object_format_is_checked(self) -> None:
         """Check the gpgsig header Git verifies in a SHA-1 repository, not an earlier gpgsig-sha256 one."""
         commit = self.create_commit_with_signatures(

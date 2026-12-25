@@ -20,15 +20,20 @@ def run_command(*args: str, env: dict[str, str] | None = None, check: bool = Tru
                 errors: str = "strict") -> subprocess.CompletedProcess[str]:
     """Run a command and include useful output when it fails."""
     try:
-        completed = subprocess.run(
+        # Capture bytes and decode here: text mode would turn a bare "\r" into "\n".
+        captured = subprocess.run(
             args,
-            text=True,
-            errors=errors,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
             check=False,
             timeout=COMMAND_TIMEOUT_SECONDS,
+        )
+        completed = subprocess.CompletedProcess(
+            captured.args,
+            captured.returncode,
+            captured.stdout.decode("utf-8", errors),
+            captured.stderr.decode("utf-8", errors),
         )
     except subprocess.TimeoutExpired as error:
         raise VerificationError(

@@ -154,7 +154,8 @@ def unsupported_signature(commit: str, field: str) -> str:
     # Names and the message may use any encoding; the signature armor is ASCII.
     commit_object = run_command("git", "cat-file", "commit", commit, errors="replace").stdout
     # Split lines only at "\n", as Git does: str.splitlines() also splits at
-    # characters such as U+2028, which would let an author name start a line.
+    # characters such as U+2028, and text-mode pipes at "\r" (run_command reads
+    # bytes), either of which would let a header value start a line.
     header = commit_object.split("\n\n", 1)[0].split("\n")
     signature = next((line for line in header if line.startswith(f"{field} ")), None)
     if signature is None:
