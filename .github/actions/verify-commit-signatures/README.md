@@ -11,13 +11,27 @@ Organization-wide rulesets run this action for configured repositories on pull r
    - Each value must be the name of a directory under `trusted-gpg-keys/teams/`: lowercase letters, digits, `-` and `_`.
    - Define the property so that only organization actors can set it, and preferably as a multi-select whose allowed values are the signer groups.
 
-2. Add each contributor's ASCII-armored **public** primary key at `trusted-gpg-keys/teams/<signer-group>/<member>.asc`.
+2. Add each contributor's ASCII-armored **public** primary key at `trusted-gpg-keys/teams/<signer-group>/<member>.asc`. `<member>` may use lowercase letters, digits, `.`, `-` and `_`.
 
    ~~~bash
    gpg --armor --export YOUR_PRIMARY_KEY_FINGERPRINT > member.asc
    ~~~
 
 Never commit secret keys, backups, or revocation certificates. Open a pull request to validate key changes.
+
+## Results
+
+The log has one line per commit: the commit hash, the signing key's primary fingerprint, and its key file. A rejected commit is an `::error::` line that ends with the reason, for example:
+
+- the commit is not signed;
+- it is signed with SSH or X.509 instead of GPG;
+- the signing key is expired or revoked;
+- the signature is bad;
+- the key is in a signer group the repository does not allow;
+- the key is not in `trusted-gpg-keys`;
+- a GitHub-signed commit is not a clean merge.
+
+GitHub shows at most 10 error annotations per step, so the job summary also lists every commit in a table, failed commits first. Neither the log nor the summary shows names or email addresses.
 
 ## Key layout
 
@@ -41,6 +55,8 @@ Primary keys and signing subkeys must use EdDSA, RSA with at least 2048 bits, or
 
 - `pull_request` (default, the **Verify keys** PR check): only problems the pull request introduces block it. Keys it adds must have an active signing subkey and use only `@lido.fi` addresses. Problems a key already had before the pull request, including expiry, are warnings.
 - `audit` (the **Audit current keys** job, started manually with *Run workflow*): every current problem is an error, so the audit fails until the keys are fixed.
+
+Errors and warnings about key files that the pull request adds or changes are annotations on line 1 of those files. They always appear in the check's annotations list, and inline in *Files changed* when line 1 is part of the diff, which it always is for a newly added file. They come before other findings, because GitHub shows only the first 10 errors and 10 warnings of a step. Findings about other keys are annotations without a file, and every finding is also in the job summary.
 
 ## Permissions
 

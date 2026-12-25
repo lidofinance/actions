@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .commands import VerificationError, run_command
+from .paths import MEMBER, SIGNER_GROUP
 
 
 FINGERPRINT = re.compile(r"[0-9A-F]{40}")
@@ -13,6 +14,10 @@ PUBLIC_KEY_BLOCK = re.compile(
     r"-----BEGIN PGP PUBLIC KEY BLOCK-----\r?\n.*?"
     r"\r?\n-----END PGP PUBLIC KEY BLOCK-----",
     re.DOTALL,
+)
+PRIVATE_KEY_MARKERS = (
+    "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    "-----BEGIN PGP SECRET KEY BLOCK-----",
 )
 C_STRING_ESCAPES = {
     "a": "\a",
@@ -30,8 +35,8 @@ C_STRING_ESCAPES = {
 
 
 @dataclass
-class Subkey:
-    """A signing-capable or non-signing OpenPGP subkey."""
+class Key:
+    """Fields GnuPG lists for both primary keys and subkeys."""
 
     fingerprint: str
     algorithm: int | None
@@ -44,41 +49,28 @@ class Subkey:
 
     @property
     def can_sign(self) -> bool:
-        """Report whether GnuPG marks this subkey as signing-capable."""
-        return "s" in self.capabilities.lower()
-
-    @property
-    def can_encrypt(self) -> bool:
-        """Report whether GnuPG marks this subkey as encryption-capable."""
-        return "e" in self.capabilities.lower()
+        # Lowercase letters are this key's own capabilities; a primary key also
+        # lists uppercase letters for what the whole key, subkeys included, can do.
+        return "s" in self.capabilities
 
 
 @dataclass
-class PrimaryKey:
-    """An OpenPGP primary key and the subkeys listed beneath it."""
+class Subkey(Key):
+    @property
+    def can_encrypt(self) -> bool:
+        return "e" in self.capabilities
 
-    fingerprint: str
-    algorithm: int | None
-    validity: str
-    created: int | None
-    expires: int | None
-    capabilities: str
-    bits: int | None = None
-    curve: str = ""
+
+@dataclass
+class PrimaryKey(Key):
     uids: set[str] = field(default_factory=set)
     revoked_uids: set[str] = field(default_factory=set)
     subkeys: list[Subkey] = field(default_factory=list)
-
-    @property
-    def can_sign(self) -> bool:
-        """Report whether GnuPG marks this primary key as signing-capable."""
-        return "s" in self.capabilities.lower()
 
 
 def unescape_gpg_colon_field(value: str) -> str:
     """Decode GnuPG's C-style escapes in a colon-listing text field."""
     def replace_escape(match: re.Match[str]) -> str:
-        """Decode one hexadecimal or named C-style escape sequence."""
         hexadecimal = match.group(1)
         return chr(int(hexadecimal, 16)) if hexadecimal else C_STRING_ESCAPES[match.group(2)]
 
@@ -89,23 +81,24 @@ def unescape_gpg_colon_field(value: str) -> str:
     )
 
 
+def key_fields(fields: list[str]) -> dict[str, object]:
+    """Read the attributes of a "pub" or "sub" record; its "fpr" record follows."""
+    return {
+        "fingerprint": "",
+        "algorithm": int(fields[3] or 0) or None,
+        "validity": fields[1].lower(),
+        "created": int(fields[5] or 0) or None,
+        "expires": int(fields[6] or 0) or None,
+        "capabilities": fields[11],
+        "bits": int(fields[2] or 0) or None,
+        "curve": fields[16].lower(),
+    }
+
+
 def parse_gpg_key_listing(source: Path, output: str) -> list[PrimaryKey]:
     """Parse GnuPG's documented --with-colons listing format."""
     keys: list[PrimaryKey] = []
-    current: PrimaryKey | None = None
-    pending: PrimaryKey | Subkey | None = None
-
-    def finalize_current_primary_key() -> None:
-        """Validate and retain the primary key currently being parsed."""
-        nonlocal current
-        if current is None:
-            return
-        if not FINGERPRINT.fullmatch(current.fingerprint):
-            raise VerificationError(f"{source}: primary key has no valid fingerprint")
-        if any(not FINGERPRINT.fullmatch(subkey.fingerprint) for subkey in current.subkeys):
-            raise VerificationError(f"{source}: subkey has no valid fingerprint")
-        keys.append(current)
-        current = None
+    pending: Key | None = None  # the key whose "fpr" record comes next
 
     for line in output.splitlines():
         # Field 17 (index 16) holds the curve name of ECC keys.
@@ -114,45 +107,29 @@ def parse_gpg_key_listing(source: Path, output: str) -> list[PrimaryKey]:
         if record in {"sec", "ssb"}:
             raise VerificationError(f"{source}: must not contain private key material")
         if record == "pub":
-            finalize_current_primary_key()
-            current = PrimaryKey(
-                fingerprint="",
-                algorithm=int(fields[3] or 0) or None,
-                validity=fields[1].lower(),
-                created=int(fields[5] or 0) or None,
-                expires=int(fields[6] or 0) or None,
-                capabilities=fields[11],
-                bits=int(fields[2] or 0) or None,
-                curve=fields[16].lower(),
-            )
-            pending = current
+            pending = PrimaryKey(**key_fields(fields))
+            keys.append(pending)
         elif record == "sub":
-            if current is None:
+            if not keys:
                 raise VerificationError(f"{source}: found a subkey before a primary key")
-            subkey = Subkey(
-                fingerprint="",
-                algorithm=int(fields[3] or 0) or None,
-                validity=fields[1].lower(),
-                created=int(fields[5] or 0) or None,
-                expires=int(fields[6] or 0) or None,
-                capabilities=fields[11],
-                bits=int(fields[2] or 0) or None,
-                curve=fields[16].lower(),
-            )
-            current.subkeys.append(subkey)
-            pending = subkey
+            pending = Subkey(**key_fields(fields))
+            keys[-1].subkeys.append(pending)
         elif record == "fpr" and pending is not None:
             pending.fingerprint = fields[9].upper()
             pending = None
-        elif record == "uid" and current is not None:
+        elif record == "uid" and keys:
             uid = unescape_gpg_colon_field(fields[9])
-            current.uids.add(uid)
+            keys[-1].uids.add(uid)
             if fields[1].lower() == "r":
-                current.revoked_uids.add(uid)
+                keys[-1].revoked_uids.add(uid)
 
-    finalize_current_primary_key()
     if not keys:
         raise VerificationError(f"{source}: contains no public OpenPGP primary key")
+    for primary in keys:
+        if not FINGERPRINT.fullmatch(primary.fingerprint):
+            raise VerificationError(f"{source}: primary key has no valid fingerprint")
+        if any(not FINGERPRINT.fullmatch(subkey.fingerprint) for subkey in primary.subkeys):
+            raise VerificationError(f"{source}: subkey has no valid fingerprint")
     return keys
 
 
@@ -160,9 +137,12 @@ def find_public_key_files(key_root: Path) -> list[Path]:
     """Find and validate public-key exports stored as <group>/<member>.asc."""
     files = sorted(source for source in key_root.rglob("*.asc") if source.is_file())
     for source in files:
-        if len(source.relative_to(key_root).parts) != 2:
+        parts = source.relative_to(key_root).parts
+        if len(parts) != 2 or not SIGNER_GROUP.fullmatch(parts[0]) or not MEMBER.fullmatch(source.stem):
+            # repr() keeps a hostile file name from adding lines to the report.
             raise VerificationError(
-                f"{source}: public keys must be stored as teams/<signer-group>/<member>.asc"
+                f"{source.as_posix()!r}: public keys must be stored as teams/<signer-group>/<member>.asc, "
+                f"with <signer-group> matching {SIGNER_GROUP.pattern} and <member> matching {MEMBER.pattern}"
             )
     if not files:
         raise VerificationError(f"{key_root}: contains no ASCII-armored public keys")
@@ -182,7 +162,7 @@ def parse_public_key_files(files: list[Path]) -> dict[Path, list[PrimaryKey]]:
                 raise VerificationError(
                     f"{source}: must contain only ASCII-armored public keys"
                 ) from error
-            if "-----BEGIN PGP PRIVATE KEY BLOCK-----" in contents or "-----BEGIN PGP SECRET KEY BLOCK-----" in contents:
+            if any(marker in contents for marker in PRIVATE_KEY_MARKERS):
                 raise VerificationError(f"{source}: must not contain private key material")
             blocks = PUBLIC_KEY_BLOCK.findall(contents)
             if not blocks or PUBLIC_KEY_BLOCK.sub("", contents).strip():

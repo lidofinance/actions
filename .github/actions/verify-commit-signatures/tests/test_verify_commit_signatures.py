@@ -10,9 +10,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
+
+import verify_commit_signatures as verifier
 
 
 ACTION_DIRECTORY = Path(__file__).resolve().parent.parent
@@ -54,12 +58,16 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
     def setUp(self) -> None:
         """Create isolated keys, trusted-key configuration, and a Git fixture."""
         self.temporary = tempfile.TemporaryDirectory(prefix="verify-commit-signatures-test-")
+        self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.summary = self.root / "step-summary.md"
         self.gpg_home = self.root / "signing-gnupg"
         self.gpg_home.mkdir(mode=0o700)
         self.gpg_env = os.environ | {"GNUPGHOME": str(self.gpg_home)}
         self.trusted_fingerprint = self.generate_signing_key("Trusted signer <trusted@example.invalid>")
-        self.unknown_fingerprint = self.generate_signing_key("Unknown signer <unknown@example.invalid>")
+        self.other_group_fingerprint = self.generate_signing_key("Other-group signer <other@example.invalid>")
         self.github_fingerprint = self.generate_signing_key("GitHub test signer <github@example.invalid>")
 
         implementation_directory = self.root / "implementation"
@@ -78,8 +86,8 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
             self.export_public_key(self.github_fingerprint), encoding="utf-8"
         )
         (team_keys / "secops").mkdir()
-        (team_keys / "secops" / "unknown.asc").write_text(
-            self.export_public_key(self.unknown_fingerprint), encoding="utf-8"
+        (team_keys / "secops" / "other.asc").write_text(
+            self.export_public_key(self.other_group_fingerprint), encoding="utf-8"
         )
         (implementation_directory / "config.py").write_text(
             'SIGNER_GROUPS_PROPERTY = "valid-signatures"\n'
@@ -96,8 +104,6 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         self.addCleanup(self.api.server_close)
         self.addCleanup(self.api.shutdown)
 
-        self.repo = self.root / "repo"
-        self.repo.mkdir()
         self.run_fixture_git("init", "-q", "-b", "master")
         self.run_fixture_git("config", "user.name", "Verifier test")
         self.run_fixture_git("config", "user.email", "verifier@example.invalid")
@@ -107,10 +113,6 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         self.run_fixture_git("add", ".")
         self.run_fixture_git("-c", "commit.gpgsign=false", "commit", "-qm", "base")
         self.base = self.run_fixture_git("rev-parse", "HEAD").stdout.strip()
-
-    def tearDown(self) -> None:
-        """Remove the temporary test fixture."""
-        self.temporary.cleanup()
 
     def set_signer_property(self, value: object) -> None:
         """Set the mocked "valid-signatures" value; MISSING omits the property."""
@@ -123,7 +125,7 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         """Run a fixture command and fail the test with its captured output."""
         completed = subprocess.run(
             args,
-            cwd=self.repo if hasattr(self, "repo") else None,
+            cwd=self.repo,
             env=env,
             text=True,
             stdout=subprocess.PIPE,
@@ -159,16 +161,11 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
             with (self.repo / "README").open("a", encoding="utf-8") as readme:
                 readme.write(change)
         self.run_fixture_git("add", ".")
-        command = ["commit", "--allow-empty", "-qm", message]
         if signed:
-            command.insert(0, f"-c")
-            command.insert(1, f"user.signingkey={signer or self.trusted_fingerprint}")
-            command.insert(2, "-c")
-            command.insert(3, "commit.gpgsign=true")
+            options = ["-c", f"user.signingkey={signer or self.trusted_fingerprint}", "-c", "commit.gpgsign=true"]
         else:
-            command.insert(0, "-c")
-            command.insert(1, "commit.gpgsign=false")
-        self.run_fixture_git(*command)
+            options = ["-c", "commit.gpgsign=false"]
+        self.run_fixture_git(*options, "commit", "--allow-empty", "-qm", message)
         return self.run_fixture_git("rev-parse", "HEAD").stdout.strip()
 
     def run_verifier(self, head: str | None = None, base: str | None = None, **overrides: str) -> subprocess.CompletedProcess[str]:
@@ -183,14 +180,26 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
                 "GITHUB_API_URL": f"http://127.0.0.1:{self.api.server_port}",
                 "GITHUB_TOKEN": TEST_TOKEN,
                 "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_SERVER_URL": "https://github.example.invalid",
+                "GITHUB_STEP_SUMMARY": str(self.summary),
                 "GNUPGHOME": str(self.gpg_home),
             } | overrides,
             check=False,
         )
 
-    def assert_verification_rejected(self, expected: str, head: str | None = None) -> None:
+    def wrap_tools(self, prefixes: dict[str, str]) -> str:
+        """Put shell wrappers for the given tools first on PATH; return the new PATH."""
+        wrappers = self.root / "wrappers"
+        wrappers.mkdir()
+        for tool, prefix in prefixes.items():
+            wrapper = wrappers / tool
+            wrapper.write_text(f'#!/bin/sh\n{prefix}exec "{shutil.which(tool)}" "$@"\n', encoding="utf-8")
+            wrapper.chmod(0o755)
+        return f"{wrappers}{os.pathsep}{os.environ['PATH']}"
+
+    def assert_verification_rejected(self, expected: str, **overrides: str) -> None:
         """Assert that verification fails and emits the expected explanation."""
-        result = self.run_verifier(head)
+        result = self.run_verifier(**overrides)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(expected, result.stdout + result.stderr)
 
@@ -211,10 +220,79 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         )
         self.assertNotIn("@", result.stdout)
 
-    def test_unknown_signer_is_rejected(self) -> None:
-        """Reject a PR commit signed by a key outside the allowed group."""
-        self.create_commit("Unknown change", signer=self.unknown_fingerprint, change="unknown\n")
-        self.assert_verification_rejected("unverifiable GPG signature")
+    def test_signer_from_another_group_is_rejected_and_named(self) -> None:
+        """Reject a key from a group the repository does not allow, and name its key file."""
+        commit = self.create_commit("Other group change", signer=self.other_group_fingerprint, change="other group\n")
+        self.assert_verification_rejected(
+            f"::error::{commit}  {self.other_group_fingerprint}  trusted-gpg-keys/teams/secops/other.asc  "
+            "signing key is not in an allowed signer group (allowed: webexp)"
+        )
+
+    def test_unreadable_key_file_in_another_group_is_skipped(self) -> None:
+        """Do not let a malformed key file in an unrelated group break verification."""
+        (self.verifier.parent / "trusted-gpg-keys" / "teams" / "secops" / "broken.asc").write_text(
+            "garbage\n", encoding="utf-8"
+        )
+        commit = self.create_commit("Other group change", signer=self.other_group_fingerprint, change="other group\n")
+        self.assert_verification_rejected(
+            f"::error::{commit}  {self.other_group_fingerprint}  trusted-gpg-keys/teams/secops/other.asc  "
+            "signing key is not in an allowed signer group (allowed: webexp)"
+        )
+
+    def test_signer_outside_trusted_keys_is_rejected(self) -> None:
+        """Reject a key that is in no key file, showing the fingerprint GnuPG reported."""
+        outsider = self.generate_signing_key("Outside signer <outside@example.invalid>")
+        commit = self.create_commit("Outside change", signer=outsider, change="outside\n")
+        self.assert_verification_rejected(f"::error::{commit}  {outsider}  -  signing key is not in trusted-gpg-keys")
+
+    def test_unsigned_commit_is_reported_as_unsigned(self) -> None:
+        """Say plainly that a commit carries no signature."""
+        commit = self.create_commit("Unsigned change", signed=False, change="unsigned\n")
+        self.assert_verification_rejected(f"::error::{commit}  -  -  commit is not signed")
+
+    def test_expired_signing_key_is_reported(self) -> None:
+        """Name the expired key and its file when the signing key has expired."""
+        commit = self.create_commit("Trusted change", change="trusted\n")
+        # The fixture keys expire after one day; verify as if three days had passed.
+        faked_time = int(time.time()) + 3 * 24 * 60 * 60
+        path = self.wrap_tools({"gpg": f'set -- --faked-system-time {faked_time} "$@"\n'})
+        self.assert_verification_rejected(
+            f"::error::{commit}  {self.trusted_fingerprint}  trusted-gpg-keys/teams/webexp/trusted.asc  "
+            "signing key has expired",
+            PATH=path,
+        )
+
+    def test_job_summary_lists_every_commit_with_failures_first(self) -> None:
+        """Write one table row per commit to the job summary, failed commits first, no names or emails."""
+        trusted = self.create_commit("Trusted change", change="trusted\n")
+        unsigned = self.create_commit("Unsigned change", signed=False, change="unsigned\n")
+        other = self.create_commit("Other group change", signer=self.other_group_fingerprint, change="other\n")
+        result = self.run_verifier()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        summary = self.summary.read_text(encoding="utf-8")
+        link = "https://github.example.invalid/example/test-repository/commit/"
+        rows = [line for line in summary.splitlines() if line.startswith("| ❌") or line.startswith("| ✅")]
+        self.assertEqual(
+            rows,
+            [
+                f"| ❌ | [`{other[:12]}`]({link}{other}) | `{self.other_group_fingerprint}` "
+                "| `trusted-gpg-keys/teams/secops/other.asc` "
+                "| signing key is not in an allowed signer group (allowed: webexp) |",
+                f"| ❌ | [`{unsigned[:12]}`]({link}{unsigned}) | — | — | commit is not signed |",
+                f"| ✅ | [`{trusted[:12]}`]({link}{trusted}) | `{self.trusted_fingerprint}` "
+                "| `trusted-gpg-keys/teams/webexp/trusted.asc` |  |",
+            ],
+        )
+        self.assertIn("❌ 2 of 3 commit(s) failed verification.", summary)
+        self.assertIn("Allowed signer groups: `webexp`", summary)
+        self.assertNotIn("@", summary + result.stdout)
+
+    def test_job_summary_reports_configuration_errors(self) -> None:
+        """Show an error that stops verification before any commit in the job summary too."""
+        self.set_signer_property(MISSING)
+        self.create_commit("Trusted change", change="trusted\n")
+        self.assertNotEqual(self.run_verifier().returncode, 0)
+        self.assertIn("has no 'valid-signatures' custom property", self.summary.read_text(encoding="utf-8"))
 
     def test_github_signed_clean_merge_is_accepted(self) -> None:
         """Allow GitHub to sign only a reproducible merge of trusted parent histories."""
@@ -251,6 +329,14 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         self.create_commit("Evil merge", signer=self.github_fingerprint)
         self.assert_verification_rejected("contains changes beyond the clean parent merge")
 
+    def test_github_key_in_signer_group_is_rejected(self) -> None:
+        """Never let a signer group trust the GitHub web-flow key for ordinary commits."""
+        (self.verifier.parent / "trusted-gpg-keys" / "teams" / "webexp" / "github.asc").write_text(
+            self.export_public_key(self.github_fingerprint), encoding="utf-8"
+        )
+        self.create_commit("Trusted change", change="trusted\n")
+        self.assert_verification_rejected("GitHub web-flow keys must not be configured as contributor signers")
+
     def test_github_signed_clean_merge_does_not_hide_unsigned_parent(self) -> None:
         """Continue checking every introduced commit behind an allowed merge."""
         self.run_fixture_git("checkout", "-qb", "feature")
@@ -259,7 +345,7 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         self.run_fixture_git(
             "merge", "--no-ff", f"-S{self.github_fingerprint}", "-qm", "GitHub merge", "feature"
         )
-        self.assert_verification_rejected("invalid, expired, revoked, or unverifiable GPG signature")
+        self.assert_verification_rejected("commit is not signed")
 
     def test_base_only_commits_are_not_validated(self) -> None:
         """Ignore unsigned commits introduced only by an advanced base branch."""
@@ -275,7 +361,7 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         self.create_commit("Trusted change", change="trusted\n")
         self.assertEqual(self.run_verifier().returncode, 0)
         self.set_signer_property(["secops"])
-        self.assert_verification_rejected("unverifiable GPG signature")
+        self.assert_verification_rejected("signing key is not in an allowed signer group (allowed: secops)")
         self.assertEqual(
             CustomPropertyApi.requests,
             [("/repos/example/test-repository/properties/values", f"Bearer {TEST_TOKEN}")] * 2,
@@ -285,7 +371,7 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         """Trust the union of all groups named in the property."""
         self.set_signer_property(["secops", "webexp"])
         self.create_commit("Trusted change", change="trusted\n")
-        self.create_commit("Second group change", signer=self.unknown_fingerprint, change="secops\n")
+        self.create_commit("Second group change", signer=self.other_group_fingerprint, change="secops\n")
         result = self.run_verifier()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -321,6 +407,12 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         self.set_signer_property(["webexp", "qa"])
         self.assert_verification_rejected("configured signer group 'qa' has no public-key directory")
 
+    def test_missing_commit_range_is_rejected(self) -> None:
+        """Require both ends of the pull request's commit range."""
+        for variable in ("BASE_SHA", "HEAD_SHA"):
+            with self.subTest(variable=variable):
+                self.assert_verification_rejected(f"{variable} is required", **{variable: ""})
+
     def test_api_error_is_rejected(self) -> None:
         """Fail closed when the custom properties cannot be read."""
         CustomPropertyApi.status = 404
@@ -329,25 +421,25 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
 
     def test_missing_token_is_rejected(self) -> None:
         """Require a token to read the custom property."""
-        self.assert_verification_rejected_with("GITHUB_TOKEN is required", GITHUB_TOKEN="")
+        self.assert_verification_rejected("GITHUB_TOKEN is required", GITHUB_TOKEN="")
 
     def test_dot_segments_in_repository_are_rejected(self) -> None:
         """Never build an API path from '.' or '..' repository segments."""
-        self.assert_verification_rejected_with(
+        self.assert_verification_rejected(
             "invalid GITHUB_REPOSITORY value", GITHUB_REPOSITORY="../properties"
         )
         self.assertEqual(CustomPropertyApi.requests, [])
 
     def test_insecure_api_url_is_rejected(self) -> None:
         """Never send the token to a non-HTTPS remote API URL."""
-        self.assert_verification_rejected_with(
+        self.assert_verification_rejected(
             "must be an HTTPS URL", GITHUB_API_URL="http://api.example.invalid"
         )
 
     def test_merge_group_event_is_rejected(self) -> None:
         """Fail on merge-queue runs, which are not supported, before reading anything."""
         self.create_commit("Trusted change", change="trusted\n")
-        self.assert_verification_rejected_with(
+        self.assert_verification_rejected(
             "the merge_group event is not supported", GITHUB_EVENT_NAME="merge_group"
         )
         self.assertEqual(CustomPropertyApi.requests, [])
@@ -368,28 +460,60 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
 
     def test_token_is_not_passed_to_subprocesses(self) -> None:
         """Keep the workflow token out of every git and gpg child process."""
-        wrappers = self.root / "wrappers"
-        wrappers.mkdir()
         leaks = self.root / "leaks"
-        for tool in ("git", "gpg"):
-            wrapper = wrappers / tool
-            wrapper.write_text(
-                "#!/bin/sh\n"
-                f'[ -n "$GITHUB_TOKEN" ] && echo {tool} >> "{leaks}"\n'
-                f'exec "{shutil.which(tool)}" "$@"\n',
-                encoding="utf-8",
-            )
-            wrapper.chmod(0o755)
+        path = self.wrap_tools({
+            tool: f'[ -n "$GITHUB_TOKEN" ] && echo {tool} >> "{leaks}"\n' for tool in ("git", "gpg")
+        })
         self.create_commit("Trusted change", change="trusted\n")
-        result = self.run_verifier(PATH=f"{wrappers}{os.pathsep}{os.environ['PATH']}")
+        result = self.run_verifier(PATH=path)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(leaks.exists(), leaks.read_text() if leaks.exists() else "")
 
-    def assert_verification_rejected_with(self, expected: str, **overrides: str) -> None:
-        """Assert failure with environment overrides and the expected explanation."""
-        result = self.run_verifier(**overrides)
-        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(expected, result.stdout + result.stderr)
+
+class SignatureStatusTest(unittest.TestCase):
+    """Map GnuPG status lines that are hard to produce in a fixture to reported problems."""
+
+    PRIMARY = "A" * 40
+    SUBKEY = "B" * 24 + "1234567890ABCDEF"
+    KEY_FILE = "trusted-gpg-keys/teams/webexp/alice.asc"
+
+    def verify(self, status: str, returncode: int = 1) -> verifier.CommitResult:
+        """Verify a commit whose git verify-commit output is the given GnuPG status."""
+        completed = subprocess.CompletedProcess([], returncode, stdout=status, stderr="")
+        key_index = {
+            key: (self.PRIMARY, self.KEY_FILE)
+            for key in (self.PRIMARY, self.SUBKEY, self.SUBKEY[-16:])
+        }
+        with patch.object(verifier, "run_command", return_value=completed):
+            return verifier.verify_commit_signature(
+                "c" * 40, {}, {self.PRIMARY}, key_index, ("webexp",)
+            )
+
+    def test_revoked_key(self) -> None:
+        """Report a revoked signing key with its primary fingerprint and file."""
+        result = self.verify(
+            "[GNUPG:] NEWSIG\n"
+            "[GNUPG:] REVKEYSIG 1234567890ABCDEF Alice <alice@example.invalid>\n"
+            f"[GNUPG:] VALIDSIG {self.SUBKEY} 2026-01-01 1 0 4 0 22 10 00 {self.PRIMARY}\n"
+        )
+        self.assertEqual(
+            (result.key, result.key_file, result.problem),
+            (self.PRIMARY, self.KEY_FILE, "signing key is revoked"),
+        )
+
+    def test_bad_signature(self) -> None:
+        """Resolve the key ID of a bad signature to its primary key."""
+        result = self.verify("[GNUPG:] NEWSIG\n[GNUPG:] BADSIG 1234567890ABCDEF Alice <alice@example.invalid>\n")
+        self.assertEqual(
+            (result.key, result.key_file, result.problem),
+            (self.PRIMARY, self.KEY_FILE, "bad signature: the commit does not match what was signed"),
+        )
+
+    def test_two_valid_signatures_are_rejected(self) -> None:
+        """Keep requiring exactly one valid signature."""
+        valid = f"[GNUPG:] VALIDSIG {self.SUBKEY} 2026-01-01 1 0 4 0 22 10 00 {self.PRIMARY}\n"
+        result = self.verify(valid * 2, returncode=0)
+        self.assertEqual(result.problem, "GPG did not report exactly one valid signature")
 
 
 if __name__ == "__main__":

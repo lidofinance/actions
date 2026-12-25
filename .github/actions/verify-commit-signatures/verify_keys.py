@@ -6,11 +6,12 @@ import re
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from src.commands import VerificationError, run_command
+from src.commands import VerificationError, resolve_commit, run_command
 from src.gpg import (
+    Key,
     PrimaryKey,
     Subkey,
     find_public_key_files,
@@ -19,6 +20,7 @@ from src.gpg import (
 from src.paths import TEAM_KEYS_DIRECTORY
 
 
+DAY_SECONDS = 24 * 60 * 60
 # Accepted public-key algorithms (OpenPGP algorithm IDs, as GnuPG lists them).
 RSA_ALGORITHMS = {1, 3}  # RSA, RSA sign-only
 ECDSA_ALGORITHM = 19
@@ -27,14 +29,18 @@ MIN_RSA_BITS = 2048
 NIST_CURVES = {"nistp256", "nistp384", "nistp521"}
 ACCEPTED_ALGORITHMS = "EdDSA, RSA with at least 2048 bits, or ECDSA on NIST P-256/P-384/P-521"
 MAX_SIGNING_SUBKEY_LIFETIME_YEARS = 5
-MAX_SIGNING_SUBKEY_LIFETIME_SECONDS = MAX_SIGNING_SUBKEY_LIFETIME_YEARS * 366 * 24 * 60 * 60
-ROTATION_WINDOW_SECONDS = 30 * 24 * 60 * 60
+MAX_SIGNING_SUBKEY_LIFETIME_SECONDS = MAX_SIGNING_SUBKEY_LIFETIME_YEARS * 366 * DAY_SECONDS
+MAX_ACTIVE_SIGNING_SUBKEYS = 4
+ROTATION_WINDOW_SECONDS = 30 * DAY_SECONDS
+EXPIRY_WARNING_DAYS = (14, 30, 60)
 UNUSABLE_VALIDITIES = {"d", "e", "i", "r"}
 # Keys introduced by a pull request must use only addresses at this domain.
 ALLOWED_EMAIL_DOMAIN = "lido.fi"
 # KEY_POLICY_MODE: "pull_request" blocks only on problems a pull request
-# introduces; "audit" (the scheduled job) reports every current problem as an error.
+# introduces; "audit" (the manual audit job) reports every current problem as an error.
 KEY_POLICY_MODES = {"pull_request", "audit"}
+# UIDs are free text; replaced in the report so they cannot start a workflow command.
+CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 UID_EMAIL = re.compile(r"<([^<>\s]+@[^<>\s]+)>\s*$|^([^<>\s]+@[^<>\s]+)$")
 
 
@@ -44,6 +50,7 @@ class Finding:
 
     level: str
     message: str
+    identity: str = ""  # the key export the finding is about, as <group>/<member>
 
 
 @dataclass
@@ -59,6 +66,11 @@ class ContributorKeyFile:
 KeySnapshot = dict[str, ContributorKeyFile]
 
 
+def is_active(key: Key, now: int) -> bool:
+    """Report whether a key is neither retired nor expired."""
+    return key.validity not in UNUSABLE_VALIDITIES and (key.expires is None or key.expires > now)
+
+
 def index_signing_subkeys(entry: ContributorKeyFile) -> dict[str, Subkey]:
     """Index every signing subkey in one contributor export by fingerprint."""
     return {
@@ -70,11 +82,17 @@ def index_signing_subkeys(entry: ContributorKeyFile) -> dict[str, Subkey]:
 
 
 def active_signing_subkeys(entry: ContributorKeyFile) -> list[Subkey]:
-    """Return active subkeys that can sign."""
     return [subkey for subkey in entry.active_subkeys if subkey.can_sign]
 
 
-def algorithm_problem(key: PrimaryKey | Subkey) -> str | None:
+def format_utc_date(timestamp: int | None) -> str:
+    """Render an optional Unix timestamp as a stable UTC date."""
+    if timestamp is None:
+        return "never"
+    return time.strftime("%Y-%m-%d", time.gmtime(timestamp))
+
+
+def algorithm_problem(key: Key) -> str | None:
     """Describe why a key's algorithm is not accepted, or return None if it is."""
     if key.algorithm == EDDSA_ALGORITHM:
         return None
@@ -101,27 +119,154 @@ def check_introduced_key(identity: str, primary: PrimaryKey, now: int) -> list[F
     for uid in sorted(primary.uids - primary.revoked_uids):
         email = uid_email(uid)
         if email is None or email.rsplit("@", 1)[1].lower() != ALLOWED_EMAIL_DOMAIN:
-            findings.append(
-                Finding(
-                    "error",
-                    f"{identity}: new primary key {primary.fingerprint} has UID {uid!r}; "
-                    f"keys added in a pull request may only use @{ALLOWED_EMAIL_DOMAIN} addresses",
-                )
-            )
+            findings.append(Finding(
+                "error",
+                f"{identity}: new primary key {primary.fingerprint} has UID {uid!r}; "
+                f"keys added in a pull request may only use @{ALLOWED_EMAIL_DOMAIN} addresses",
+            ))
     usable = primary.validity not in UNUSABLE_VALIDITIES and any(
-        subkey.can_sign
-        and subkey.validity not in UNUSABLE_VALIDITIES
-        and (subkey.expires is None or subkey.expires > now)
-        for subkey in primary.subkeys
+        subkey.can_sign and is_active(subkey, now) for subkey in primary.subkeys
     )
     if not usable:
-        findings.append(
-            Finding(
+        findings.append(Finding(
+            "error",
+            f"{identity}: new primary key {primary.fingerprint} is expired, revoked, "
+            "or has no active signing subkey",
+        ))
+    return findings
+
+
+def check_primary_keys(entry: ContributorKeyFile) -> list[Finding]:
+    """Check the UIDs, expiry, and capabilities of an export's primary keys."""
+    identity = entry.identity
+    findings: list[Finding] = []
+    if not entry.shared_uids:
+        findings.append(Finding(
+            "error",
+            f"{identity}: all primary keys in one contributor export must share a name/email UID",
+        ))
+    for primary in entry.keys.values():
+        if primary.expires is not None:
+            findings.append(Finding(
                 "error",
-                f"{identity}: new primary key {primary.fingerprint} is expired, revoked, "
-                "or has no active signing subkey",
-            )
+                f"{identity}: primary key {primary.fingerprint} must not have an expiration",
+            ))
+        if primary.can_sign:
+            findings.append(Finding(
+                "warning",
+                f"{identity}: primary key {primary.fingerprint} has signing capability; keep it offline",
+            ))
+        if primary.validity in UNUSABLE_VALIDITIES:
+            findings.append(Finding(
+                "warning",
+                f"{identity}: primary key {primary.fingerprint} is retired "
+                f"({primary.validity or 'unknown status'})",
+            ))
+    return findings
+
+
+def check_signing_subkey_lifetime(identity: str, subkey: Subkey, now: int) -> Finding | None:
+    """Check that an active signing subkey has a valid expiry within the lifetime limit."""
+    if subkey.expires is None:
+        return Finding("error", f"{identity}: signing subkey {subkey.fingerprint} has no expiration")
+    if subkey.created is None or subkey.expires <= subkey.created:
+        return Finding(
+            "error",
+            f"{identity}: signing subkey {subkey.fingerprint} has an invalid expiration",
         )
+    # Measure from now, not from creation: extending a subkey's expiry by up
+    # to the limit at a time is the expected rotation practice.
+    if subkey.expires - now > MAX_SIGNING_SUBKEY_LIFETIME_SECONDS:
+        return Finding(
+            "error",
+            f"{identity}: signing subkey {subkey.fingerprint} is valid for more than "
+            f"{MAX_SIGNING_SUBKEY_LIFETIME_YEARS} years from now (expires {format_utc_date(subkey.expires)})",
+        )
+    return None
+
+
+def check_signing_subkey_expiry_soon(identity: str, subkey: Subkey, now: int) -> Finding | None:
+    """Warn when an active signing subkey expires within one of the warning thresholds."""
+    if subkey.expires is None:
+        return None
+    for days in EXPIRY_WARNING_DAYS:
+        if subkey.expires - now <= days * DAY_SECONDS:
+            return Finding(
+                "warning",
+                f"{identity}: signing subkey {subkey.fingerprint} expires within {days} days",
+            )
+    return None
+
+
+def check_subkey_counts(
+    entry: ContributorKeyFile, active: list[Subkey], now: int, has_introduced: bool, strict: bool
+) -> list[Finding]:
+    """Check the number of active signing subkeys, including rotations."""
+    identity = entry.identity
+    findings: list[Finding] = []
+    if not active and strict:
+        findings.append(Finding("error", f"{identity}: has no active signing subkey"))
+    elif not active and not has_introduced:
+        # A new key without one is already an error from check_introduced_key.
+        findings.append(Finding(
+            "warning",
+            f"{identity}: has no active signing subkey "
+            "(added before this pull request, so it does not block; renew or remove it)",
+        ))
+
+    if len(active) > MAX_ACTIVE_SIGNING_SUBKEYS:
+        findings.append(Finding(
+            "error",
+            f"{identity}: has {len(active)} active signing subkeys "
+            f"(maximum is {MAX_ACTIVE_SIGNING_SUBKEYS})",
+        ))
+    elif len(active) > 2:
+        long_lived = [
+            subkey
+            for subkey in active
+            if subkey.expires is None or subkey.expires > now + ROTATION_WINDOW_SECONDS
+        ]
+        if len(long_lived) > 2:
+            findings.append(Finding(
+                "error",
+                f"{identity}: rotation has more than two active signing subkeys beyond 30 days",
+            ))
+        else:
+            findings.append(Finding(
+                "warning",
+                f"{identity}: rotation in progress with {len(active)} active signing subkeys",
+            ))
+    return findings
+
+
+def check_recommended_subkey_counts(entry: ContributorKeyFile, active: list[Subkey]) -> list[Finding]:
+    """Warn when an export does not have the recommended two signing and two encryption subkeys."""
+    encryption_subkeys = [subkey for subkey in entry.active_subkeys if subkey.can_encrypt]
+    return [
+        Finding(
+            "warning",
+            f"{entry.identity}: has {count} active {kind} subkey(s); "
+            "the GPG signing guide recommends exactly two",
+        )
+        for kind, count in (("signing", len(active)), ("encryption", len(encryption_subkeys)))
+        if count != 2
+    ]
+
+
+def check_algorithms(entry: ContributorKeyFile, active: list[Subkey]) -> list[Finding]:
+    """Check that primary keys and active signing subkeys use accepted algorithms."""
+    findings: list[Finding] = []
+    for kind, key in [
+        *(("primary key", primary) for primary in entry.keys.values()),
+        *(("signing subkey", subkey) for subkey in active),
+    ]:
+        problem = algorithm_problem(key)
+        if problem is not None:
+            findings.append(Finding(
+                "error",
+                f"{entry.identity}: {kind} {key.fingerprint} uses {problem}; "
+                f"accepted: {ACCEPTED_ALGORITHMS}",
+            ))
     return findings
 
 
@@ -136,269 +281,109 @@ def check_current_key_file(
     request, including one that renews them. With strict (audit mode), an
     export with no active signing subkey is always an error.
     """
-    findings: list[Finding] = []
-    for fingerprint in sorted(introduced & set(entry.keys)):
-        findings.extend(check_introduced_key(entry.identity, entry.keys[fingerprint], now))
-    if not entry.shared_uids:
-        findings.append(
-            Finding(
-                "error",
-                f"{entry.identity}: all primary keys in one contributor export must share a name/email UID",
-            )
-        )
-
-    for primary in entry.keys.values():
-        if primary.expires is not None:
-            findings.append(
-                Finding(
-                    "error",
-                    f"{entry.identity}: primary key {primary.fingerprint} must not have an expiration",
-                )
-            )
-        if primary.can_sign:
-            findings.append(
-                Finding(
-                    "warning",
-                    f"{entry.identity}: primary key {primary.fingerprint} has signing capability; keep it offline",
-                )
-            )
-        if primary.validity in UNUSABLE_VALIDITIES:
-            findings.append(
-                Finding(
-                    "warning",
-                    f"{entry.identity}: primary key {primary.fingerprint} is retired "
-                    f"({primary.validity or 'unknown status'})",
-                )
-            )
-
     # Expiry rules apply only to subkeys that can still sign: a revoked or
     # expired subkey is harmless, and must stay in the export so the
     # verifier keeps seeing its revocation.
-    for subkey in active_signing_subkeys(entry):
-        if subkey.expires is None:
-            findings.append(
-                Finding(
-                    "error",
-                    f"{entry.identity}: signing subkey {subkey.fingerprint} has no expiration",
-                )
-            )
-        elif subkey.created is None or subkey.expires <= subkey.created:
-            findings.append(
-                Finding(
-                    "error",
-                    f"{entry.identity}: signing subkey {subkey.fingerprint} has an invalid expiration",
-                )
-            )
-        # Measure from now, not from creation: extending a subkey's expiry by up
-        # to the limit at a time is the expected rotation practice.
-        elif subkey.expires - now > MAX_SIGNING_SUBKEY_LIFETIME_SECONDS:
-            findings.append(
-                Finding(
-                    "error",
-                    f"{entry.identity}: signing subkey {subkey.fingerprint} is valid for more than "
-                    f"{MAX_SIGNING_SUBKEY_LIFETIME_YEARS} years from now (expires {format_utc_date(subkey.expires)})",
-                )
-            )
     active = active_signing_subkeys(entry)
-    if not active and strict:
-        findings.append(Finding("error", f"{entry.identity}: has no active signing subkey"))
-    elif not active and not introduced & set(entry.keys):
-        findings.append(
-            Finding(
-                "warning",
-                f"{entry.identity}: has no active signing subkey "
-                "(added before this pull request, so it does not block; renew or remove it)",
-            )
-        )
-    if len(active) > 4:
-        findings.append(
-            Finding(
-                "error",
-                f"{entry.identity}: has {len(active)} active signing subkeys (maximum is 4)",
-            )
-        )
-    else:
-        long_lived = [
-            subkey
-            for subkey in active
-            if subkey.expires is None or subkey.expires > now + ROTATION_WINDOW_SECONDS
-        ]
-        if len(active) > 2 and len(long_lived) > 2:
-            findings.append(
-                Finding(
-                    "error",
-                    f"{entry.identity}: rotation has more than two active signing subkeys beyond 30 days",
-                )
-            )
-        elif len(active) > 2:
-            findings.append(
-                Finding(
-                    "warning",
-                    f"{entry.identity}: rotation in progress with {len(active)} active signing subkeys",
-                )
-            )
-
-    for subkey in active:
-        if subkey.expires is None:
-            continue
-        remaining = subkey.expires - now
-        if remaining <= 14 * 24 * 60 * 60:
-            threshold = 14
-        elif remaining <= 30 * 24 * 60 * 60:
-            threshold = 30
-        elif remaining <= 60 * 24 * 60 * 60:
-            threshold = 60
-        else:
-            continue
-        findings.append(
-            Finding(
-                "warning",
-                f"{entry.identity}: signing subkey {subkey.fingerprint} expires within {threshold} days",
-            )
-        )
-    encryption_subkeys = [
-        subkey for subkey in entry.active_subkeys if subkey.can_encrypt
-    ]
-    if len(active) != 2:
-        findings.append(
-            Finding(
-                "warning",
-                f"{entry.identity}: has {len(active)} active signing subkey(s); "
-                "the GPG signing guide recommends exactly two",
-            )
-        )
-    if len(encryption_subkeys) != 2:
-        findings.append(
-            Finding(
-                "warning",
-                f"{entry.identity}: has {len(encryption_subkeys)} active encryption subkey(s); "
-                "the GPG signing guide recommends exactly two",
-            )
-        )
-    for kind, key in [
-        *(("primary key", primary) for primary in entry.keys.values()),
-        *(("signing subkey", subkey) for subkey in active),
-    ]:
-        problem = algorithm_problem(key)
-        if problem is not None:
-            findings.append(
-                Finding(
-                    "error",
-                    f"{entry.identity}: {kind} {key.fingerprint} uses {problem}; "
-                    f"accepted: {ACCEPTED_ALGORITHMS}",
-                )
-            )
+    introduced = introduced & entry.keys.keys()
+    findings: list[Finding] = []
+    for fingerprint in sorted(introduced):
+        findings.extend(check_introduced_key(entry.identity, entry.keys[fingerprint], now))
+    findings.extend(check_primary_keys(entry))
+    lifetime = [check_signing_subkey_lifetime(entry.identity, subkey, now) for subkey in active]
+    findings.extend(finding for finding in lifetime if finding)
+    findings.extend(check_subkey_counts(entry, active, now, bool(introduced), strict))
+    expiring = [check_signing_subkey_expiry_soon(entry.identity, subkey, now) for subkey in active]
+    findings.extend(finding for finding in expiring if finding)
+    findings.extend(check_recommended_subkey_counts(entry, active))
+    findings.extend(check_algorithms(entry, active))
     return findings
 
 
-def format_utc_date(timestamp: int | None) -> str:
-    """Render an optional Unix timestamp as a stable UTC date."""
-    if timestamp is None:
-        return "never"
-    return time.strftime("%Y-%m-%d", time.gmtime(timestamp))
-
-
-def check_key_lifecycle_changes(
-    before: KeySnapshot | None, after: KeySnapshot
+def describe_primary_key_changes(
+    identity: str, old: ContributorKeyFile, new: ContributorKeyFile
 ) -> list[Finding]:
-    """Describe additions, removals, rotations, and UID or expiry changes."""
-    if before is None:
-        return [
-            Finding(
-                "warning",
-                "initial key-policy snapshot; no base export is available for comparison",
-            )
-        ]
-
+    """Describe primary-key additions and removals, and UID changes."""
     findings: list[Finding] = []
-    for identity in sorted(set(before) | set(after)):
-        old = before.get(identity)
+    if not (old.shared_uids & new.shared_uids):
+        findings.append(Finding(
+            "error",
+            f"{identity}: primary-key change does not preserve a common name/email UID "
+            "with the base export",
+        ))
+    elif old.shared_uids != new.shared_uids:
+        findings.append(Finding("warning", f"{identity}: shared name/email UID set changed"))
+
+    for fingerprint in sorted(new.keys.keys() - old.keys.keys()):
+        findings.append(Finding(
+            "warning",
+            f"{identity}: primary key added: {fingerprint} "
+            "(master-key rotation requires SecOps review)",
+        ))
+    for fingerprint in sorted(old.keys.keys() - new.keys.keys()):
+        findings.append(Finding("warning", f"{identity}: primary key removed: {fingerprint}"))
+    for fingerprint in sorted(old.keys.keys() & new.keys.keys()):
+        old_uids = old.keys[fingerprint].uids
+        new_uids = new.keys[fingerprint].uids
+        for uid in sorted(new_uids - old_uids):
+            findings.append(Finding(
+                "warning", f"{identity}: UID added to primary key {fingerprint}: {uid!r}"
+            ))
+        for uid in sorted(old_uids - new_uids):
+            findings.append(Finding(
+                "warning", f"{identity}: UID removed from primary key {fingerprint}: {uid!r}"
+            ))
+    return findings
+
+
+def describe_signing_subkey_changes(
+    identity: str, old: ContributorKeyFile, new: ContributorKeyFile
+) -> list[Finding]:
+    """Describe signing-subkey additions, removals, and expiry or status changes."""
+    findings: list[Finding] = []
+    old_subkeys = index_signing_subkeys(old)
+    new_subkeys = index_signing_subkeys(new)
+    for fingerprint in sorted(new_subkeys.keys() - old_subkeys.keys()):
+        findings.append(Finding(
+            "warning",
+            f"{identity}: signing subkey added: {fingerprint} "
+            f"(expires {format_utc_date(new_subkeys[fingerprint].expires)})",
+        ))
+    for fingerprint in sorted(old_subkeys.keys() - new_subkeys.keys()):
+        findings.append(Finding("warning", f"{identity}: signing subkey removed: {fingerprint}"))
+    for fingerprint in sorted(old_subkeys.keys() & new_subkeys.keys()):
+        old_subkey = old_subkeys[fingerprint]
+        new_subkey = new_subkeys[fingerprint]
+        if old_subkey.expires != new_subkey.expires:
+            findings.append(Finding(
+                "warning",
+                f"{identity}: signing subkey {fingerprint} expiration changed from "
+                f"{format_utc_date(old_subkey.expires)} to "
+                f"{format_utc_date(new_subkey.expires)}",
+            ))
+        if old_subkey.validity != new_subkey.validity:
+            findings.append(Finding(
+                "warning",
+                f"{identity}: signing subkey {fingerprint} status changed from "
+                f"{old_subkey.validity or 'unknown'} to "
+                f"{new_subkey.validity or 'unknown'}",
+            ))
+    return findings
+
+
+def check_key_lifecycle_changes(before: KeySnapshot, after: KeySnapshot) -> list[Finding]:
+    """Describe how each base export changed: removal, rotations, and UID or expiry changes."""
+    findings: list[Finding] = []
+    for identity in sorted(before):
         new = after.get(identity)
-        if old is None:
-            continue
         if new is None:
-            findings.append(Finding("warning", f"{identity}: contributor export removed"))
-            continue
-
-        old_fingerprints = set(old.keys)
-        new_fingerprints = set(new.keys)
-        if not (old.shared_uids & new.shared_uids):
-            findings.append(
-                Finding(
-                    "error",
-                    f"{identity}: primary-key change does not preserve a common name/email UID "
-                    "with the base export",
-                )
-            )
-        elif old.shared_uids != new.shared_uids:
-            findings.append(
-                Finding("warning", f"{identity}: shared name/email UID set changed")
-            )
-        for fingerprint in sorted(new_fingerprints - old_fingerprints):
-            findings.append(
-                Finding(
-                    "warning",
-                    f"{identity}: primary key added: {fingerprint} "
-                    "(master-key rotation requires SecOps review)",
-                )
-            )
-        for fingerprint in sorted(old_fingerprints - new_fingerprints):
-            findings.append(
-                Finding("warning", f"{identity}: primary key removed: {fingerprint}")
-            )
-        for fingerprint in sorted(old_fingerprints & new_fingerprints):
-            old_key = old.keys[fingerprint]
-            new_key = new.keys[fingerprint]
-            for uid in sorted(new_key.uids - old_key.uids):
-                findings.append(
-                    Finding(
-                        "warning",
-                        f"{identity}: UID added to primary key {fingerprint}: {uid!r}",
-                    )
-                )
-            for uid in sorted(old_key.uids - new_key.uids):
-                findings.append(
-                    Finding(
-                        "warning",
-                        f"{identity}: UID removed from primary key {fingerprint}: {uid!r}",
-                    )
-                )
-
-        old_subkeys = index_signing_subkeys(old)
-        new_subkeys = index_signing_subkeys(new)
-        for fingerprint in sorted(set(new_subkeys) - set(old_subkeys)):
-            findings.append(
-                Finding(
-                    "warning",
-                    f"{identity}: signing subkey added: {fingerprint} "
-                    f"(expires {format_utc_date(new_subkeys[fingerprint].expires)})",
-                )
-            )
-        for fingerprint in sorted(set(old_subkeys) - set(new_subkeys)):
-            findings.append(
-                Finding("warning", f"{identity}: signing subkey removed: {fingerprint}")
-            )
-        for fingerprint in sorted(set(old_subkeys) & set(new_subkeys)):
-            old_subkey = old_subkeys[fingerprint]
-            new_subkey = new_subkeys[fingerprint]
-            if old_subkey.expires != new_subkey.expires:
-                findings.append(
-                    Finding(
-                        "warning",
-                        f"{identity}: signing subkey {fingerprint} expiration changed from "
-                        f"{format_utc_date(old_subkey.expires)} to "
-                        f"{format_utc_date(new_subkey.expires)}",
-                    )
-                )
-            if old_subkey.validity != new_subkey.validity:
-                findings.append(
-                    Finding(
-                        "warning",
-                        f"{identity}: signing subkey {fingerprint} status changed from "
-                        f"{old_subkey.validity or 'unknown'} to "
-                        f"{new_subkey.validity or 'unknown'}",
-                    )
-                )
+            changes = [Finding("warning", f"{identity}: contributor export removed")]
+        else:
+            changes = [
+                *describe_primary_key_changes(identity, before[identity], new),
+                *describe_signing_subkey_changes(identity, before[identity], new),
+            ]
+        findings.extend(replace(finding, identity=identity) for finding in changes)
     return findings
 
 
@@ -417,8 +402,7 @@ def build_key_snapshot(key_root: Path, now: int) -> KeySnapshot:
                     f"{previous_source} and {source}"
                 )
 
-        relative = source.relative_to(key_root)
-        identity = relative.with_suffix("").as_posix()
+        identity = source.relative_to(key_root).with_suffix("").as_posix()
         entries[identity] = ContributorKeyFile(
             identity=identity,
             keys={primary.fingerprint: primary for primary in primary_keys},
@@ -428,30 +412,36 @@ def build_key_snapshot(key_root: Path, now: int) -> KeySnapshot:
                 for primary in primary_keys
                 if primary.validity not in UNUSABLE_VALIDITIES
                 for subkey in primary.subkeys
-                if subkey.validity not in UNUSABLE_VALIDITIES
-                and (subkey.expires is None or subkey.expires > now)
+                if is_active(subkey, now)
             ],
         )
     return entries
 
 
-def materialize_base_key_root(
-    base_sha: str, current_root: Path, destination: Path
-) -> bool:
-    """Write the trusted-key tree from a base commit to a temporary directory."""
+def repository_path(key_root: Path) -> str:
+    """Return key_root relative to the root of the Git repository that contains it."""
     repository_root = Path(
         run_command("git", "rev-parse", "--show-toplevel").stdout.strip()
     ).resolve()
     try:
-        relative_root = current_root.resolve().relative_to(repository_root).as_posix()
+        return key_root.resolve().relative_to(repository_root).as_posix()
     except ValueError as error:
         raise VerificationError(
-            f"key root {current_root} is outside Git repository {repository_root}"
+            f"key root {key_root} is outside Git repository {repository_root}"
         ) from error
 
-    files = run_command(
-        "git", "ls-tree", "-r", "--name-only", base_sha, "--", relative_root
-    ).stdout.splitlines()
+
+def materialize_base_key_root(base_sha: str, relative_root: str, destination: Path) -> None:
+    """Write the key tree at relative_root, as of the base commit, to destination."""
+    listing = run_command(
+        "git", "ls-tree", "-r", "--name-only", "-z", base_sha, "--", relative_root
+    ).stdout
+    files = [source for source in listing.split("\0") if source]
+    if not files:
+        raise VerificationError(
+            f"base commit {base_sha} has no public keys under {relative_root}; "
+            "key changes can only be checked against a base that already uses this layout"
+        )
     for source in files:
         target = destination / Path(source).relative_to(relative_root)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -459,11 +449,34 @@ def materialize_base_key_root(
             run_command("git", "show", f"{base_sha}:{source}").stdout,
             encoding="utf-8",
         )
-    return bool(files)
+
+
+def changed_key_files(base_sha: str, relative_root: str, snapshot: KeySnapshot) -> dict[str, str]:
+    """Map each current export the pull request changed to its repository path.
+
+    The diff starts where the branch left the base, so changes that reached the
+    base branch later are not attributed to the pull request. These paths only
+    place annotations: if Git cannot compute them, no export counts as changed.
+    """
+    # Unlike "git diff --merge-base", "git merge-base" picks one best common
+    # ancestor when criss-cross merges leave several.
+    merge_base = run_command("git", "merge-base", base_sha, "HEAD", check=False)
+    if merge_base.returncode:
+        return {}
+    diff = run_command(
+        "git", "diff", "--name-only", "--no-renames", "-z",
+        merge_base.stdout.strip(), "--", relative_root,
+        check=False,
+    )
+    if diff.returncode:
+        return {}
+    changed = set(diff.stdout.split("\0"))
+    paths = {identity: f"{relative_root}/{identity}.asc" for identity in snapshot}
+    return {identity: path for identity, path in paths.items() if path in changed}
 
 
 def collect_policy_findings(
-    before: KeySnapshot | None, after: KeySnapshot, now: int, strict: bool = False
+    before: KeySnapshot, after: KeySnapshot, now: int, strict: bool = False
 ) -> list[Finding]:
     """Check every current export and describe changes since the base.
 
@@ -473,32 +486,43 @@ def collect_policy_findings(
     problem (for example a different count or expiry date) still blocks.
     With strict (audit mode), every current problem stays an error.
     """
-    previous = {
-        fingerprint
-        for entry in (before or {}).values()
-        for fingerprint in entry.keys
-    }
+    previous = {fingerprint for entry in before.values() for fingerprint in entry.keys}
     findings: list[Finding] = []
     for identity, entry in after.items():
-        base_entry = None if strict else (before or {}).get(identity)
-        existing_errors = (
-            {
+        existing_errors: set[str] = set()
+        if not strict and identity in before:
+            existing_errors = {
                 finding.message
-                for finding in check_current_key_file(base_entry, now, set())
+                for finding in check_current_key_file(before[identity], now, set())
                 if finding.level == "error"
             }
-            if base_entry is not None
-            else set()
-        )
         for finding in check_current_key_file(entry, now, set(entry.keys) - previous, strict):
             if finding.level == "error" and finding.message in existing_errors:
-                finding = Finding(
-                    "warning",
-                    f"{finding.message} (already present before this pull request, so it does not block)",
+                finding = replace(
+                    finding,
+                    level="warning",
+                    message=f"{finding.message} (already present before this pull request, so it does not block)",
                 )
-            findings.append(finding)
+            findings.append(replace(finding, identity=identity))
     findings.extend(check_key_lifecycle_changes(before, after))
     return findings
+
+
+def escape_table_pipes(text: str) -> str:
+    """Escape "|" so text cannot end a Markdown table cell."""
+    return text.replace("|", "\\|")
+
+
+def escape_command_value(text: str, *, is_property: bool = False) -> str:
+    """Escape a workflow-command value so it cannot end the line or start another command."""
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return text.replace(":", "%3A").replace(",", "%2C") if is_property else text
+
+
+def annotation(finding: Finding, path: str | None) -> str:
+    """Format a finding as a GitHub workflow command, attached to its key file when given."""
+    location = f" file={escape_command_value(path, is_property=True)},line=1" if path else ""
+    return f"::{finding.level}{location}::{escape_command_value(finding.message)}"
 
 
 def render_report(snapshot: KeySnapshot, findings: list[Finding]) -> str:
@@ -512,16 +536,10 @@ def render_report(snapshot: KeySnapshot, findings: list[Finding]) -> str:
     for identity, entry in sorted(snapshot.items()):
         signing_subkeys = active_signing_subkeys(entry)
         next_expiry = min(
-            (
-                subkey.expires
-                for subkey in signing_subkeys
-                if subkey.expires is not None
-            ),
+            (subkey.expires for subkey in signing_subkeys if subkey.expires is not None),
             default=None,
         )
-        shared_uid = (", ".join(sorted(entry.shared_uids)) or "—").replace(
-            "|", "\\|"
-        ).replace("\n", " ")
+        shared_uid = CONTROL_CHARACTERS.sub(" ", escape_table_pipes(", ".join(sorted(entry.shared_uids)) or "—"))
         lines.append(
             f"| {identity} | {shared_uid} | {len(entry.keys)} | "
             f"{len(signing_subkeys)} | {format_utc_date(next_expiry)} |"
@@ -537,7 +555,7 @@ def render_report(snapshot: KeySnapshot, findings: list[Finding]) -> str:
 
 
 def main() -> int:
-    """Analyze head and base public-key trees, then write a policy report."""
+    """Check the keys at KEY_ROOT against policy and BASE_SHA; print the report, then annotations."""
     # An empty KEY_ROOT would resolve to the working directory; use the default.
     key_root = Path(os.environ.get("KEY_ROOT") or TEAM_KEYS_DIRECTORY).resolve()
     try:
@@ -546,26 +564,27 @@ def main() -> int:
             raise VerificationError(
                 f"KEY_POLICY_MODE must be one of {', '.join(sorted(KEY_POLICY_MODES))}: {mode!r}"
             )
-        base_value = os.environ.get("BASE_SHA", "")
-        if not base_value:
-            raise VerificationError("BASE_SHA is required")
-        base_sha = run_command(
-            "git", "rev-parse", "--verify", "--end-of-options", f"{base_value}^{{commit}}"
-        ).stdout.strip()
+        base_sha = resolve_commit("BASE_SHA")
         now = int(time.time())
         current = build_key_snapshot(key_root, now)
+        relative_root = repository_path(key_root)
         with tempfile.TemporaryDirectory(prefix="gpg-key-policy-base-") as temporary:
             base_root = Path(temporary) / "teams"
-            before = build_key_snapshot(base_root, now) if materialize_base_key_root(base_sha, key_root, base_root) else None
+            materialize_base_key_root(base_sha, relative_root, base_root)
+            before = build_key_snapshot(base_root, now)
         findings = collect_policy_findings(before, current, now, strict=mode == "audit")
+        changed = changed_key_files(base_sha, relative_root, current)
         content = render_report(current, findings)
     except VerificationError as error:
         findings = [Finding("error", str(error))]
+        changed = {}
         content = "## Verify keys\n\n### Errors\n\n- " + str(error) + "\n"
 
     print(content, end="")
-    for finding in findings:
-        print(f"::{finding.level}::{finding.message}", file=sys.stderr)
+    # Annotations on key files the pull request added or changed come first:
+    # GitHub shows only the first 10 warnings and 10 errors of a step.
+    for finding in sorted(findings, key=lambda finding: finding.identity not in changed):
+        print(annotation(finding, changed.get(finding.identity)), file=sys.stderr)
     return 1 if any(finding.level == "error" for finding in findings) else 0
 
 
