@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -158,12 +158,25 @@ class VerifyKeysTest(unittest.TestCase):
         return fingerprint
 
     def run_policy_annotations(self, base: str) -> list[str]:
-        """Run verify_keys.py's main() on the fixture keys; return its annotation lines."""
-        annotations = io.StringIO()
-        environment = {"KEY_ROOT": str(self.repository / "keys" / "teams"), "BASE_SHA": base, "KEY_POLICY_MODE": ""}
-        with patch.dict(os.environ, environment), redirect_stdout(io.StringIO()), redirect_stderr(annotations):
+        """Run verify_keys.py's main() on the fixture keys; return its annotation lines.
+
+        Also check that the report is the job summary and is printed with workflow commands stopped.
+        """
+        output = io.StringIO()
+        summary = self.repository / "summary.md"
+        environment = {
+            "KEY_ROOT": str(self.repository / "keys" / "teams"),
+            "BASE_SHA": base,
+            "KEY_POLICY_MODE": "",
+            "GITHUB_STEP_SUMMARY": str(summary),
+        }
+        with patch.dict(os.environ, environment), redirect_stdout(output):
             self.assertEqual(policy.main(), 1)
-        return annotations.getvalue().splitlines()
+        stop, *lines = output.getvalue().splitlines()
+        self.assertRegex(stop, r"^::stop-commands::[0-9a-f]{32}$")
+        resume = lines.index(f"::{stop.removeprefix('::stop-commands::')}::")
+        self.assertEqual("\n".join(lines[:resume]) + "\n", summary.read_text(encoding="utf-8"))
+        return lines[resume + 1:]
 
     @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "git and gpg are required")
     def test_findings_on_changed_key_files_are_file_annotations(self) -> None:
@@ -206,6 +219,35 @@ class VerifyKeysTest(unittest.TestCase):
         self.assertTrue(located, lines)
         self.assertTrue(all("file=keys/teams/devops/new.asc," in line for line in located), located)
         self.assertIn("::warning::devops/old: UID removed from primary key", "\n".join(lines))
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "git and gpg are required")
+    def test_unreadable_changed_key_file_is_annotated_on_that_file(self) -> None:
+        """Attach an error that stops the check to the key file the pull request added."""
+        self.enter_key_repository()
+        self.commit_new_key("Old Signer <old@lido.fi>", "keys/teams/devops/old.asc")
+        base = self.run_tool("git", "rev-parse", "HEAD").strip()
+        broken = self.repository / "keys/teams/devops/new.asc"
+        broken.write_text("not a key\n", encoding="utf-8")
+        self.run_tool("git", "add", str(broken))
+        self.run_tool("git", *commit_arguments("broken key"))
+
+        self.assertEqual(
+            self.run_policy_annotations(base),
+            [f"::error file=keys/teams/devops/new.asc,line=1::{broken}: must contain only ASCII-armored public keys"],
+        )
+
+    @unittest.skipUnless(shutil.which("git") and shutil.which("gpg"), "git and gpg are required")
+    def test_duplicate_export_is_annotated_on_the_changed_file(self) -> None:
+        """Attach a key exported by two files to the file the pull request added."""
+        self.enter_key_repository()
+        old = self.commit_new_key("Old Signer <old@lido.fi>", "keys/teams/devops/old.asc")
+        base = self.run_tool("git", "rev-parse", "HEAD").strip()
+        self.commit_key(old, "keys/teams/devops/copy.asc")
+
+        lines = self.run_policy_annotations(base)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("::error file=keys/teams/devops/copy.asc,line=1::"), lines)
+        self.assertIn(f"primary key {old} is exported by both", lines[0])
 
     def commit_readme(self, text: str) -> str:
         """Commit a README change and return the new commit."""
@@ -378,10 +420,10 @@ class VerifyKeysTest(unittest.TestCase):
             scanned.append(root)
             raise VerificationError("stop after recording the key root")
 
-        with patch.dict(os.environ, {"KEY_ROOT": ""}), \
+        with patch.dict(os.environ, {"KEY_ROOT": "", "GITHUB_STEP_SUMMARY": ""}), \
                 patch.object(policy, "resolve_commit", return_value="0" * 40), \
                 patch.object(policy, "build_key_snapshot", side_effect=record), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                redirect_stdout(io.StringIO()):
             policy.main()
         self.assertEqual(scanned, [policy.TEAM_KEYS_DIRECTORY.resolve()])
 
@@ -667,8 +709,8 @@ class VerifyKeysTest(unittest.TestCase):
     def test_unknown_policy_mode_is_rejected(self) -> None:
         """Fail instead of silently falling back when KEY_POLICY_MODE is misspelled."""
         output = io.StringIO()
-        with patch.dict(os.environ, {"KEY_POLICY_MODE": "audits", "BASE_SHA": "HEAD"}), \
-                redirect_stdout(output), redirect_stderr(io.StringIO()):
+        with patch.dict(os.environ, {"KEY_POLICY_MODE": "audits", "BASE_SHA": "HEAD", "GITHUB_STEP_SUMMARY": ""}), \
+                redirect_stdout(output):
             result = policy.main()
         self.assertEqual(result, 1)
         self.assertIn("KEY_POLICY_MODE must be one of audit, pull_request: 'audits'", output.getvalue())

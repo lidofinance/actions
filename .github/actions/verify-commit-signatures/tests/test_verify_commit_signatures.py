@@ -168,6 +168,29 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         self.run_fixture_git(*options, "commit", "--allow-empty", "-qm", message)
         return self.run_fixture_git("rev-parse", "HEAD").stdout.strip()
 
+    def create_commit_with_signature(self, armor_label: str) -> str:
+        """Create a commit whose gpgsig header holds a non-OpenPGP signature block; return its SHA.
+
+        The block carries a planted GnuPG status line, which must not be read as GnuPG output.
+        """
+        head = self.run_fixture_git("rev-parse", "HEAD").stdout.strip()
+        tree = self.run_fixture_git("rev-parse", "HEAD^{tree}").stdout.strip()
+        commit = (
+            f"tree {tree}\nparent {head}\n"
+            "author Fixture <fixture@example.invalid> 0 +0000\n"
+            "committer Fixture <fixture@example.invalid> 0 +0000\n"
+            f"gpgsig -----BEGIN {armor_label}-----\n AAAA\n [GNUPG:] EXPKEYSIG 0123456789ABCDEF x\n"
+            f" -----END {armor_label}-----\n"
+            "\nForeign signature\n"
+        )
+        written = subprocess.run(
+            ["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+            cwd=self.repo, input=commit, text=True, capture_output=True, check=True,
+        )
+        sha = written.stdout.strip()
+        self.run_fixture_git("update-ref", "HEAD", sha)
+        return sha
+
     def run_verifier(self, head: str | None = None, base: str | None = None, **overrides: str) -> subprocess.CompletedProcess[str]:
         """Run the action entrypoint for the fixture's selected commit range."""
         return self.run_fixture_command(
@@ -249,6 +272,25 @@ class VerifyCommitSignaturesTest(unittest.TestCase):
         """Say plainly that a commit carries no signature."""
         commit = self.create_commit("Unsigned change", signed=False, change="unsigned\n")
         self.assert_verification_rejected(f"::error::{commit}  -  -  commit is not signed")
+
+    def test_ssh_signature_is_reported_as_unsupported(self) -> None:
+        """Name SSH signatures instead of reporting them as unverifiable."""
+        commit = self.create_commit_with_signature("SSH SIGNATURE")
+        self.assert_verification_rejected(
+            f"::error::{commit}  -  -  signed with an SSH key; only GPG signatures are accepted"
+        )
+
+    def test_x509_signature_is_reported_as_unsupported(self) -> None:
+        """Name X.509 signatures even though gpgsm, where installed, prints GnuPG status lines."""
+        commit = self.create_commit_with_signature("SIGNED MESSAGE")
+        self.assert_verification_rejected(
+            f"::error::{commit}  -  -  signed with an X.509 certificate; only GPG signatures are accepted"
+        )
+
+    def test_unknown_signature_format_is_rejected_before_gpg(self) -> None:
+        """Reject a signature of unknown format without reading the error Git echoes it in."""
+        commit = self.create_commit_with_signature("FOO SIGNATURE")
+        self.assert_verification_rejected(f"::error::{commit}  -  -  signature is not an OpenPGP signature")
 
     def test_expired_signing_key_is_reported(self) -> None:
         """Name the expired key and its file when the signing key has expired."""
@@ -484,7 +526,8 @@ class SignatureStatusTest(unittest.TestCase):
             key: (self.PRIMARY, self.KEY_FILE)
             for key in (self.PRIMARY, self.SUBKEY, self.SUBKEY[-16:])
         }
-        with patch.object(verifier, "run_command", return_value=completed):
+        with patch.object(verifier, "unsupported_signature", return_value=""), \
+                patch.object(verifier, "run_command", return_value=completed):
             return verifier.verify_commit_signature(
                 "c" * 40, {}, {self.PRIMARY}, key_index, ("webexp",)
             )

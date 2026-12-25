@@ -3,13 +3,14 @@
 
 import os
 import re
-import sys
+import secrets
 import tempfile
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from src.commands import VerificationError, resolve_commit, run_command
+from src.github_actions import escape_command_value, escape_table_pipes, write_step_summary
 from src.gpg import (
     Key,
     PrimaryKey,
@@ -39,7 +40,7 @@ ALLOWED_EMAIL_DOMAIN = "lido.fi"
 # KEY_POLICY_MODE: "pull_request" blocks only on problems a pull request
 # introduces; "audit" (the manual audit job) reports every current problem as an error.
 KEY_POLICY_MODES = {"pull_request", "audit"}
-# UIDs are free text; replaced in the report so they cannot start a workflow command.
+# UIDs are free text; replaced in the report so they cannot break its table.
 CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f]")
 UID_EMAIL = re.compile(r"<([^<>\s]+@[^<>\s]+)>\s*$|^([^<>\s]+@[^<>\s]+)$")
 
@@ -399,7 +400,9 @@ def build_key_snapshot(key_root: Path, now: int) -> KeySnapshot:
             if previous_source != source:
                 raise VerificationError(
                     f"primary key {primary.fingerprint} is exported by both "
-                    f"{previous_source} and {source}"
+                    f"{previous_source} and {source}",
+                    previous_source,
+                    source,
                 )
 
         identity = source.relative_to(key_root).with_suffix("").as_posix()
@@ -451,28 +454,31 @@ def materialize_base_key_root(base_sha: str, relative_root: str, destination: Pa
         )
 
 
-def changed_key_files(base_sha: str, relative_root: str, snapshot: KeySnapshot) -> dict[str, str]:
-    """Map each current export the pull request changed to its repository path.
+def changed_key_files(base_sha: str, relative_root: str) -> set[str]:
+    """Return the identities (<group>/<member>) of the key files the pull request added or changed.
 
     The diff starts where the branch left the base, so changes that reached the
-    base branch later are not attributed to the pull request. These paths only
-    place annotations: if Git cannot compute them, no export counts as changed.
+    base branch later are not attributed to the pull request. These identities
+    only place annotations: if Git cannot compute them, no file counts as changed.
     """
     # Unlike "git diff --merge-base", "git merge-base" picks one best common
     # ancestor when criss-cross merges leave several.
     merge_base = run_command("git", "merge-base", base_sha, "HEAD", check=False)
     if merge_base.returncode:
-        return {}
+        return set()
     diff = run_command(
-        "git", "diff", "--name-only", "--no-renames", "-z",
+        "git", "diff", "--name-only", "--no-renames", "--diff-filter=d", "-z",
         merge_base.stdout.strip(), "--", relative_root,
         check=False,
     )
     if diff.returncode:
-        return {}
-    changed = set(diff.stdout.split("\0"))
-    paths = {identity: f"{relative_root}/{identity}.asc" for identity in snapshot}
-    return {identity: path for identity, path in paths.items() if path in changed}
+        return set()
+    prefix = f"{relative_root}/"
+    return {
+        path.removeprefix(prefix).removesuffix(".asc")
+        for path in diff.stdout.split("\0")
+        if path.startswith(prefix) and path.endswith(".asc")
+    }
 
 
 def collect_policy_findings(
@@ -506,17 +512,6 @@ def collect_policy_findings(
             findings.append(replace(finding, identity=identity))
     findings.extend(check_key_lifecycle_changes(before, after))
     return findings
-
-
-def escape_table_pipes(text: str) -> str:
-    """Escape "|" so text cannot end a Markdown table cell."""
-    return text.replace("|", "\\|")
-
-
-def escape_command_value(text: str, *, is_property: bool = False) -> str:
-    """Escape a workflow-command value so it cannot end the line or start another command."""
-    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-    return text.replace(":", "%3A").replace(",", "%2C") if is_property else text
 
 
 def annotation(finding: Finding, path: str | None) -> str:
@@ -555,9 +550,11 @@ def render_report(snapshot: KeySnapshot, findings: list[Finding]) -> str:
 
 
 def main() -> int:
-    """Check the keys at KEY_ROOT against policy and BASE_SHA; print the report, then annotations."""
+    """Check the keys at KEY_ROOT against policy and BASE_SHA; report them, then annotate findings."""
     # An empty KEY_ROOT would resolve to the working directory; use the default.
     key_root = Path(os.environ.get("KEY_ROOT") or TEAM_KEYS_DIRECTORY).resolve()
+    relative_root = ""
+    changed: set[str] = set()
     try:
         mode = os.environ.get("KEY_POLICY_MODE") or "pull_request"
         if mode not in KEY_POLICY_MODES:
@@ -565,26 +562,39 @@ def main() -> int:
                 f"KEY_POLICY_MODE must be one of {', '.join(sorted(KEY_POLICY_MODES))}: {mode!r}"
             )
         base_sha = resolve_commit("BASE_SHA")
+        relative_root = repository_path(key_root)
+        changed = changed_key_files(base_sha, relative_root)
         now = int(time.time())
         current = build_key_snapshot(key_root, now)
-        relative_root = repository_path(key_root)
         with tempfile.TemporaryDirectory(prefix="gpg-key-policy-base-") as temporary:
             base_root = Path(temporary) / "teams"
             materialize_base_key_root(base_sha, relative_root, base_root)
             before = build_key_snapshot(base_root, now)
         findings = collect_policy_findings(before, current, now, strict=mode == "audit")
-        changed = changed_key_files(base_sha, relative_root, current)
         content = render_report(current, findings)
     except VerificationError as error:
-        findings = [Finding("error", str(error))]
-        changed = {}
+        # An error about a key file the pull request changed is annotated on that file.
+        identities = [
+            source.relative_to(key_root).with_suffix("").as_posix()
+            for source in error.sources
+            if source.is_relative_to(key_root)
+        ]
+        identity = next((identity for identity in identities if identity in changed), "")
+        findings = [Finding("error", str(error), identity)]
         content = "## Verify keys\n\n### Errors\n\n- " + str(error) + "\n"
 
+    write_step_summary(content)
+    # GitHub also runs legacy "##[command]" text found anywhere in a log line,
+    # and the report quotes UIDs, so it is printed with commands stopped.
+    token = secrets.token_hex(16)
+    print(f"::stop-commands::{token}")
     print(content, end="")
+    print(f"::{token}::")
     # Annotations on key files the pull request added or changed come first:
     # GitHub shows only the first 10 warnings and 10 errors of a step.
     for finding in sorted(findings, key=lambda finding: finding.identity not in changed):
-        print(annotation(finding, changed.get(finding.identity)), file=sys.stderr)
+        path = f"{relative_root}/{finding.identity}.asc" if finding.identity in changed else None
+        print(annotation(finding, path))
     return 1 if any(finding.level == "error" for finding in findings) else 0
 
 

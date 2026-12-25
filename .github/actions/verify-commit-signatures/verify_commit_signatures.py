@@ -9,6 +9,7 @@ from pathlib import Path
 
 from config import GITHUB_WEB_FLOW_PRIMARY_FINGERPRINTS, SIGNER_GROUPS_PROPERTY
 from src.commands import VerificationError, resolve_commit, run_command
+from src.github_actions import escape_command_value, escape_table_pipes, write_step_summary
 from src.gpg import FINGERPRINT, parse_gpg_key_listing, parse_public_key_files
 from src.paths import ACTION_DIRECTORY, GITHUB_WEB_FLOW_KEY_FILE, TEAM_KEYS_DIRECTORY
 from src.properties import fetch_custom_property_values, parse_signer_groups
@@ -27,6 +28,7 @@ BAD_GPG_STATUSES = {
 }
 # Status codes whose first argument is the key ID of the signing key.
 KEY_ID_STATUSES = ("ERRSIG", "NO_PUBKEY", "BADSIG", "EXPKEYSIG", "REVKEYSIG", "EXPSIG", "GOODSIG")
+OPENPGP_ARMOR_HEADERS = ("-----BEGIN PGP SIGNATURE-----", "-----BEGIN PGP MESSAGE-----")
 SUMMARY_TITLE = "## Verify commit signatures"
 
 # Maps a fingerprint or long key ID (primary or subkey) to (primary fingerprint, key file).
@@ -137,8 +139,8 @@ def check_github_merge(commit: str) -> str:
     return ""
 
 
-def describe_missing_signature(commit: str) -> str:
-    """Explain a commit for which GnuPG reported nothing: unsigned, or not an OpenPGP signature."""
+def unsupported_signature(commit: str) -> str:
+    """Explain why a commit has no OpenPGP signature to check, or return "" when it has one."""
     header = run_command("git", "cat-file", "commit", commit).stdout.split("\n\n", 1)[0]
     signature = next(
         (line for line in header.splitlines() if line.startswith(("gpgsig ", "gpgsig-sha256 "))),
@@ -146,11 +148,17 @@ def describe_missing_signature(commit: str) -> str:
     )
     if signature is None:
         return "commit is not signed"
-    if "BEGIN SSH SIGNATURE" in signature:
+    # Only OpenPGP signatures may reach GnuPG status parsing: gpgsm prints status
+    # lines for X.509 signatures too, and Git echoes a signature of unknown format
+    # in its error, where planted "[GNUPG:]" lines would read as status lines.
+    armor = signature.split(" ", 1)[1]
+    if armor.startswith("-----BEGIN SSH SIGNATURE-----"):
         return "signed with an SSH key; only GPG signatures are accepted"
-    if "BEGIN SIGNED MESSAGE" in signature:
+    if armor.startswith("-----BEGIN SIGNED MESSAGE-----"):
         return "signed with an X.509 certificate; only GPG signatures are accepted"
-    return "signature could not be verified"
+    if not armor.startswith(OPENPGP_ARMOR_HEADERS):
+        return "signature is not an OpenPGP signature"
+    return ""
 
 
 def signing_key(statuses: list[list[str]]) -> str:
@@ -175,6 +183,8 @@ def verify_commit_signature(
     signer_groups: tuple[str, ...],
 ) -> CommitResult:
     """Verify one commit and describe its signing key and any problem."""
+    if problem := unsupported_signature(commit):
+        return CommitResult(commit, problem=problem)
     completed = run_command("git", "verify-commit", "--raw", commit, env=gpg_env, check=False)
     statuses = [
         line.split()[1:]
@@ -187,9 +197,7 @@ def verify_commit_signature(
     not_allowed = f"signing key is not in an allowed signer group (allowed: {', '.join(signer_groups)})"
 
     codes = {status[0] for status in statuses}
-    if not statuses:
-        result.problem = describe_missing_signature(commit)
-    elif bad := next((code for code in BAD_GPG_STATUSES if code in codes), None):
+    if bad := next((code for code in BAD_GPG_STATUSES if code in codes), None):
         # Other groups' keys are not imported, so GnuPG reports them as NO_PUBKEY;
         # a key file tells them apart from unknown keys.
         result.problem = not_allowed if bad == "NO_PUBKEY" and key_file else BAD_GPG_STATUSES[bad]
@@ -204,9 +212,9 @@ def verify_commit_signature(
     return result
 
 
-def escape_table_pipes(text: str) -> str:
-    """Escape "|" so text cannot end a Markdown table cell."""
-    return text.replace("|", "\\|")
+def error_command(message: str) -> str:
+    """Format a message as an error annotation that cannot spill onto other log lines."""
+    return f"::error::{escape_command_value(message)}"
 
 
 def markdown_cell(text: str) -> str:
@@ -221,14 +229,6 @@ def commit_link(commit: str) -> str:
     if not server or not repository:
         return markdown_cell(commit[:12])
     return f"[{markdown_cell(commit[:12])}]({server}/{repository}/commit/{commit})"
-
-
-def write_step_summary(markdown: str) -> None:
-    """Append Markdown to the job summary, when running in GitHub Actions."""
-    path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if path:
-        with open(path, "a", encoding="utf-8") as summary:
-            summary.write(markdown)
 
 
 def summary_table(results: list[CommitResult], signer_groups: tuple[str, ...]) -> str:
@@ -306,20 +306,14 @@ def main() -> None:
             )
             results.append(result)
             if result.problem:
-                print(
-                    f"::error::{commit}  {result.key or '-'}  {result.key_file or '-'}  "
-                    f"{result.problem}"
-                )
+                print(error_command(f"{commit}  {result.key or '-'}  {result.key_file or '-'}  {result.problem}"))
             else:
                 print(f"{commit}  {result.key}  {result.key_file}")
 
     write_step_summary(summary_table(results, signer_groups))
     failed = sum(bool(result.problem) for result in results)
     if failed:
-        print(
-            f"::error::{failed} of {len(commits)} PR commit(s) violate the signer policy",
-            file=sys.stderr,
-        )
+        print(error_command(f"{failed} of {len(commits)} PR commit(s) violate the signer policy"), file=sys.stderr)
         raise SystemExit(1)
     print(f"Verified {len(commits)} PR commit(s).")
 
@@ -328,6 +322,6 @@ if __name__ == "__main__":
     try:
         main()
     except VerificationError as error:
-        print(f"::error::{error}", file=sys.stderr)
+        print(error_command(str(error)), file=sys.stderr)
         write_step_summary(f"{SUMMARY_TITLE}\n\n❌ {error}\n\n")
         raise SystemExit(1)

@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from pathlib import Path
 
 
 COMMAND_TIMEOUT_SECONDS = 300
@@ -9,6 +10,10 @@ COMMAND_TIMEOUT_SECONDS = 300
 
 class VerificationError(RuntimeError):
     """An error that should fail verification without a Python traceback."""
+
+    def __init__(self, message: str, *sources: Path) -> None:
+        super().__init__(message)
+        self.sources = sources  # the key files the error is about, if any
 
 
 def run_command(*args: str, env: dict[str, str] | None = None,
