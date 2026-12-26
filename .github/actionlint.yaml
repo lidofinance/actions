@@ -3,3 +3,7 @@ paths:
     ignore:
       # actionlint v1.7.12 does not yet recognize GitHub's concurrency queue.
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/k8s-preview.yml:
+    ignore:
+      # actionlint v1.7.12 does not yet recognize GitHub's concurrency queue.
+      - 'unexpected key "queue" for "concurrency" section'
