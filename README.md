@@ -28,6 +28,45 @@ jobs:
     uses: lidofinance/actions/.github/workflows/prepare-release-draft.yml@main
 ```
 
+### `k8s-validate-helmcharts.yml`
+
+The workflow builds Helm dependencies, lints and renders each `values-k8s-*.yaml`
+in the caller. It then checks Blackbox coverage for `nginx-apps` Ingress hosts in
+`prod` and `prod-critical` separately. The default `blackbox_mode: warning`
+annotates missing coverage without blocking a PR. Switch to `enforce` when the
+team has migrated its checks. Invalid inputs and render errors fail in both modes.
+
+```yaml
+jobs:
+  validate:
+    uses: lidofinance/actions/.github/workflows/k8s-validate-helmcharts.yml@<reviewed-commit-sha>
+    with:
+      blackbox_mode: warning
+```
+
+Coverage follows `apps/apps-<env>.yaml` and `apps/apps-external-<env>.yaml`.
+The action renders those releases again with their Argo CD names, namespaces
+and values files, including `values-k8s-<env>.<suffix>.yaml` for extra team
+namespaces. Entries pointing outside the caller's default branch or repository
+are reported as unverifiable. The action never fetches other repositories.
+
+To cover a host, register the team's `blackbox-checks` chart in the same
+environment. Use an HTTPS target on the same hostname (e.g. `https://api.example.org/health`),
+an HTTP module and an `http_` job. Checks with `sensitivity: none` or
+`alerts: disabled` do not cover the host. The check uses rendered
+`ScrapeConfig` resources only. It ignores `nginx-internal`, legacy checks
+and live cluster state.
+
+To run locally from the team repository after `helm dependency build` on
+each registered chart, use Python 3.11+ with PyYAML and Helm 3:
+
+```sh
+python3 ../actions/.github/actions/k8s-blackbox-coverage/main.py \
+  --repository lidofinance/helm-charts-si --mode warning
+```
+
+When updating the composite action, pin its commit in the reusable workflow.
+
 ### `k8s-build-push-harbor.yml`
 
 This reusable workflow validates application source, builds a Docker image, and
