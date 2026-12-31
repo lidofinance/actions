@@ -1,0 +1,144 @@
+name: npm publish
+
+# Publishes the caller's packages to npm through trusted publishing (OIDC).
+# There is no NPM_TOKEN: npm issues a short-lived token after checking the
+# caller's repository, the caller's workflow file name and the environment.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'GitHub environment of the caller repo that gates the publish job'
+        required: true
+        type: string
+      release-tool:
+        description: 'semantic-release (one package) or multi-semantic-release (monorepo)'
+        required: true
+        type: string
+      build-script:
+        description: 'package.json script that builds the packages'
+        default: 'build'
+        type: string
+      check-script:
+        description: 'package.json script with extra checks, run in the dry run; empty to skip'
+        default: ''
+        type: string
+      up-to-date-with:
+        description: 'Fail if the current branch is behind this one; empty to skip. Set to main for prereleases'
+        default: ''
+        type: string
+      audit:
+        description: 'Fail on known vulnerabilities in dependencies (yarn npm audit)'
+        default: true
+        type: boolean
+      node-version:
+        description: 'Node.js version'
+        default: '24'
+        type: string
+
+permissions: {}
+
+jobs:
+  preflight:
+    name: Preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Validate inputs
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          # An empty name would run the publish job with no environment: no approval, no branch limits.
+          if [ -z "$ENVIRONMENT" ]; then
+            echo "::error::environment must not be empty"
+            exit 1
+          fi
+
+      # A prerelease branch must have the stable branch merged in, or
+      # semantic-release (which only sees tags merged into the branch) computes
+      # a version below the latest stable.
+      - name: Ensure the branch is up to date
+        if: inputs.up-to-date-with != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE: ${{ inputs.up-to-date-with }}
+        run: |
+          set -euo pipefail
+          behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_REF_NAME...$BASE" --jq '.ahead_by')
+          # Fail closed: a non-numeric result (API error / unexpected body) must
+          # block the publish, not silently pass the check.
+          if ! [[ "$behind" =~ ^[0-9]+$ ]]; then
+            echo "::error::could not compare $GITHUB_REF_NAME with $BASE (got: '$behind')"
+            exit 1
+          fi
+          if [ "$behind" -gt 0 ]; then
+            echo "::error::$GITHUB_REF_NAME is behind $BASE by $behind commit(s): merge $BASE into $GITHUB_REF_NAME first"
+            exit 1
+          fi
+
+  dry-run:
+    name: Pre-publish
+    needs: preflight
+    permissions:
+      contents: write
+      issues: write
+    uses: ./.github/workflows/npm-publish-dry-run.yml
+    with:
+      release-tool: ${{ inputs.release-tool }}
+      build-script: ${{ inputs.build-script }}
+      check-script: ${{ inputs.check-script }}
+      node-version: ${{ inputs.node-version }}
+
+  publish:
+    name: Publish
+    needs: dry-run
+    runs-on: ubuntu-latest # trusted publishing requires a GitHub-hosted runner
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: write # push the tag, create the GitHub release
+      issues: write # comment on released issues
+      id-token: write # npm trusted publishing (OIDC) + provenance
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 0 = full history + all tags; semantic-release needs them to find the
+          # last release and compute the next version.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          # setup-node caches on its own when package.json names npm as the package
+          # manager; a poisoned cache would run in the job that can publish.
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Build
+        env:
+          BUILD_SCRIPT: ${{ inputs.build-script }}
+        run: yarn run "$BUILD_SCRIPT"
+
+      - name: Verify provenance attestations & registry signatures of installed dependencies
+        run: npm audit signatures
+
+      - name: Audit dependencies for known vulnerabilities
+        if: inputs.audit
+        run: yarn npm audit --recursive --no-deprecations
+
+      - name: Publish
+        env:
+          RELEASE_TOOL: ${{ inputs.release-tool }} # validated in the dry run
+          # In a monorepo `npm version` would otherwise reinstall the whole tree
+          # against package versions that are not published yet.
+          NPM_CONFIG_WORKSPACES_UPDATE: 'false'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: yarn run "$RELEASE_TOOL"

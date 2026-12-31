@@ -1,0 +1,97 @@
+name: npm publish dry run
+
+# Builds the caller's packages and reports what a release would publish.
+# Holds no npm credentials and no id-token, so it cannot publish anything.
+
+on:
+  workflow_call:
+    inputs:
+      release-tool:
+        description: 'semantic-release (one package) or multi-semantic-release (monorepo)'
+        required: true
+        type: string
+      build-script:
+        description: 'package.json script that builds the packages'
+        default: 'build'
+        type: string
+      check-script:
+        description: 'package.json script with extra checks (types, lint, tests); empty to skip'
+        default: ''
+        type: string
+      node-version:
+        description: 'Node.js version'
+        default: '24'
+        type: string
+
+permissions: {}
+
+jobs:
+  dry-run:
+    name: Dry run
+    runs-on: ubuntu-latest
+    environment: pre-publish
+    permissions:
+      contents: write # semantic-release checks push access even in a dry run
+      issues: write # @semantic-release/github
+      # no id-token: this job must not be able to obtain an npm publish token
+    steps:
+      - name: Validate inputs
+        env:
+          RELEASE_TOOL: ${{ inputs.release-tool }}
+        run: |
+          case "$RELEASE_TOOL" in
+            semantic-release | multi-semantic-release) ;;
+            *) echo "::error::release-tool must be semantic-release or multi-semantic-release"; exit 1 ;;
+          esac
+
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 0 = full history + all tags; semantic-release needs them to find the
+          # last release and compute the next version.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: 'yarn'
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      - name: Build
+        env:
+          BUILD_SCRIPT: ${{ inputs.build-script }}
+        run: yarn run "$BUILD_SCRIPT"
+
+      - name: Run checks
+        if: inputs.check-script != ''
+        env:
+          CHECK_SCRIPT: ${{ inputs.check-script }}
+        run: yarn run "$CHECK_SCRIPT"
+
+      - name: Dry run publish
+        env:
+          RELEASE_TOOL: ${{ inputs.release-tool }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          output="$RUNNER_TEMP/release-output"
+          args=(--dry-run --silent --verify-conditions @semantic-release/github)
+          # multi-semantic-release writes its own job summary; the one below replaces it.
+          if [ "$RELEASE_TOOL" = multi-semantic-release ]; then
+            args+=(--no-summary)
+          fi
+          # @semantic-release/npm verifyConditions is skipped: there is no npm auth
+          # here. The publish job verifies OIDC before it creates a tag.
+          yarn run "$RELEASE_TOOL" "${args[@]}" > "$output" || { cat "$output"; exit 1; }
+          plan=$(grep -E '#|\*' "$output" || true)
+          if [ -n "$plan" ]; then
+            printf '# Packages to be published:\n%s\n' "$plan" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Nothing will be published" >> "$GITHUB_STEP_SUMMARY"
+          fi

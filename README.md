@@ -28,6 +28,60 @@ jobs:
     uses: lidofinance/actions/.github/workflows/prepare-release-draft.yml@main
 ```
 
+### `npm-publish.yml`
+
+Publishes packages to npm through [trusted publishing (OIDC)](https://docs.npmjs.com/trusted-publishers),
+without an `NPM_TOKEN`. It runs a preflight, a dry run (`npm-publish-dry-run.yml`,
+no `id-token`), then the publish job, which waits for approval in the caller's
+GitHub environment. `npm-publish-dry-run.yml` can also be called on its own.
+
+Requires yarn 4 and `semantic-release` >= 25 (one package) or
+`@lidofinance/multi-semantic-release` >= 1.3.0 (monorepo).
+
+```yaml
+name: Publish to NPM
+on:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+jobs:
+  publish:
+    uses: lidofinance/actions/.github/workflows/npm-publish.yml@<full-commit-sha>
+    permissions:
+      contents: write
+      issues: write
+      id-token: write
+    with:
+      environment: production
+      release-tool: semantic-release
+```
+
+| Input | Required | Description | Default |
+|-------|----------|-------------|---------|
+| `environment` | yes | Environment of the caller repository that gates the publish job | - |
+| `release-tool` | yes | `semantic-release` or `multi-semantic-release` | - |
+| `build-script` | no | `package.json` script that builds the packages | `build` |
+| `check-script` | no | `package.json` script with extra checks, run in the dry run | `""` |
+| `up-to-date-with` | no | Fail if the current branch is behind this one; use `main` for prereleases | `""` |
+| `audit` | no | Fail on known vulnerabilities in dependencies | `true` |
+| `node-version` | no | Node.js version | `24` |
+
+Before the first publish:
+
+- Create the environments in the caller repository. GitHub creates a missing one
+  with no protection. npm does not check the branch, so the environment is what
+  protects publishing: limit it to the release branch, require reviewers, prevent
+  self-review and disallow admin bypass. `pre-publish` needs no secrets.
+- Add a trusted publisher on npm for every package: the **caller's** repository,
+  the **caller's** workflow file name (for example `publish.yml`, not
+  `npm-publish.yml`) and the environment name. Allow `npm publish` and
+  `npm dist-tag` in it. Release and prerelease workflows need one record each.
+  A record expires if nothing is published through it within 2 days.
+- Pin the workflow to a full commit SHA: its code runs with the right to publish.
+
 ### `k8s-build-push-harbor.yml`
 
 This reusable workflow validates application source, builds a Docker image, and
