@@ -3,6 +3,8 @@ name: Test K8s workflow security logic
 on:
   pull_request:
     paths:
+      - ".github/actions/k8s-blackbox-coverage/**"
+      - ".github/workflows/k8s-validate-helmcharts.yml"
       - ".github/actions/k8s-harbor-helper/**"
       - ".github/workflows/ci-k8s-workflow-unit-tests.yml"
       - ".github/workflows/k8s-build-push-harbor.yml"
@@ -11,6 +13,8 @@ on:
     branches:
       - main
     paths:
+      - ".github/actions/k8s-blackbox-coverage/**"
+      - ".github/workflows/k8s-validate-helmcharts.yml"
       - ".github/actions/k8s-harbor-helper/**"
       - ".github/workflows/ci-k8s-workflow-unit-tests.yml"
       - ".github/workflows/k8s-build-push-harbor.yml"
@@ -48,3 +52,9 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           PYTHONPATH: .github/actions/k8s-harbor-helper
         run: python3 -m unittest discover --start-directory .github/actions/k8s-harbor-helper/tests --pattern 'test_*.py' --verbose
+
+      - name: Test Blackbox coverage
+        working-directory: .github/actions/k8s-blackbox-coverage
+        run: |
+          python -I -m pip install --require-hashes --only-binary=:all: -r requirements.lock
+          python -B -m unittest discover -s tests -v
