@@ -1,0 +1,22 @@
+name: DHI base image check
+description: Lists the Dockerfile base images that are not Docker Hardened Images
+
+inputs:
+  path:
+    description: Repository checkout to scan
+    required: true
+  comment_file:
+    description: File that receives the PR comment when there are findings
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Find base images that are not DHI
+      shell: bash
+      working-directory: ${{ inputs.path }}
+      env:
+        COMMENT_FILE: ${{ inputs.comment_file }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      # -I: Python must not import modules from the checked-out repository.
+      run: python3 -I "$GITHUB_ACTION_PATH/dhi_check.py" "$COMMENT_FILE"

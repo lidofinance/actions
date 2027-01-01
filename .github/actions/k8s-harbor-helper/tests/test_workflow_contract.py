@@ -7,7 +7,7 @@ import yaml
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
 WORKFLOW = REPOSITORY_ROOT / ".github/workflows/k8s-build-push-harbor.yml"
-HELPER_SHA = "7ffc0136e460b5c66d8c9f84b2f2a89dedd0366a"
+HELPER_SHA = "6cfc2ab4466367064a6452c0c78ce98e5e110112"
 HELPER_REFERENCE = "lidofinance/actions/.github/actions/k8s-harbor-helper"
 SETUP_PYTHON_SHA = "5fda3b95a4ea91299a34e894583c3862153e4b97"
 SOCKET_WORKFLOW = REPOSITORY_ROOT / ".github/workflows/socketdev-release-scan.yml"
@@ -81,7 +81,6 @@ class WorkflowContractTests(unittest.TestCase):
                 "configure",
                 "populate-build-info",
                 "prepare-context",
-                "prepare-dhi-policy",
                 "prepare-trivy",
                 "revalidate-release",
                 "summarize-trivy",
@@ -299,7 +298,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIsNotNone(check)
         self.assertIn("DOCKERFILE: ${{ steps.context.outputs.dockerfile }}", check.group())
         self.assertIn("TARGET: ${{ inputs.target }}", check.group())
-        self.assertIn("DHI_POLICY: ${{ steps.dhi-policy.outputs.dhi_policy }}", check.group())
+        self.assertNotIn("\n          DHI_POLICY:", check.group())
         for argument, output in (
             ("BUILD_VERSION", "image_tag"), ("BUILD_BRANCH", "source_branch"),
             ("BUILD_COMMIT", "source_sha"),
@@ -309,6 +308,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("continue-on-error: true", check.group())
         self.assertNotIn("if:", check.group())
 
+    @unittest.skip("DHI exceptions are not required")
     def test_policy_snapshot_is_archived_before_validation_even_when_check_blocks(self) -> None:
         self.assertLess(
             self.workflow.index("command: prepare-dhi-policy"),
@@ -339,9 +339,7 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_only_advisory_security_steps_can_continue_on_error(self) -> None:
         advisory = {
-            "Download trusted DHI exceptions",
-            "Upload effective DHI exceptions and source",
-            "Check DHI base images and approved exceptions",
+            "Check DHI base images",
             "Login to DHI registry",
             "Login to Docker Hub for Lido DHI",
             "Create Lido VEX repository token",
@@ -350,7 +348,8 @@ class WorkflowContractTests(unittest.TestCase):
             "Upload Trivy vulnerability report",
         }
         actual = set()
-        for block in re.split(r"(?m)^      - name: ", self.workflow)[1:]:
+        active = re.sub(r"(?m)^ *#.*\n", "", self.workflow)  # without the commented-out steps
+        for block in re.split(r"(?m)^      - name: ", active)[1:]:
             if "continue-on-error:" in block:
                 name = block.splitlines()[0]
                 if name in {"Create Lido VEX repository token", "Prepare trusted Trivy VEX configuration", "Scan Docker image with Trivy"}:
@@ -399,10 +398,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("--vuln-type", self.workflow)
 
     def test_missing_reports_do_not_block_the_advisory_pipeline(self) -> None:
-        for name in (
-            "Upload Trivy vulnerability report",
-            "Upload effective DHI exceptions and source",
-        ):
+        for name in ("Upload Trivy vulnerability report",):
             block = re.search(
                 rf"(?ms)^      - name: {re.escape(name)}.*?(?=^      - name:)",
                 self.workflow,

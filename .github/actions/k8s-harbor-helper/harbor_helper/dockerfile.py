@@ -28,6 +28,8 @@ FRONTEND = re.compile(
     r"(?:docker.io/)?docker/dockerfile:1(?:\.[0-9]+){0,2}"
     r"(?:@sha256:[0-9a-f]{64})?"
 )
+# dhi.io and its Lido mirror on Docker Hub.
+DHI_PREFIXES = ("dhi.io/", "lidofinance/dhi-", "docker.io/lidofinance/dhi-")
 
 
 @dataclass(frozen=True)
@@ -154,7 +156,7 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
             continue
 
         # Only leading Dockerfile flags are relevant; shell commands and JSON
-        # bodies are not interpreted. Docker requires --flag=value syntax here.
+        # bodies are not interpreted. --from and --mount need --flag=value.
         lexer = shlex.shlex(value, posix=True)
         lexer.whitespace_split = True
         lexer.commenters = ""
@@ -163,11 +165,13 @@ def image_references(text: str, build_args: Mapping[str, str]) -> list[ImageRefe
                 if not flag.startswith("--"):
                     break
                 key, separator, argument = flag.partition("=")
-                if not separator:
-                    raise WorkflowError(
-                        f"Dockerfile line {line}: unsupported Dockerfile flag {flag}"
-                    )
                 key = key.lower()
+                if not separator:
+                    if key in {"--from", "--mount"}:
+                        raise WorkflowError(
+                            f"Dockerfile line {line}: unsupported Dockerfile flag {flag}"
+                        )
+                    continue  # a flag without a value, such as COPY --link
                 if key == "--from" and instruction in {"COPY", "ADD"}:
                     add(argument, line, instruction, allow_index=True)
                 if key == "--mount" and instruction == "RUN":
@@ -241,11 +245,9 @@ def check_dhi(
     if target not in TARGETS:
         raise WorkflowError(f"Unknown DHI policy target '{target}'")
     repository = required(environment, "GITHUB_REPOSITORY")
-    # The prepare step always writes a validated snapshot, including an empty
-    # one when downloading fails. A missing/corrupted snapshot is a wiring error.
-    if policy_path is None:
-        policy_path = Path(required(environment, "DHI_POLICY"))
-    exceptions = _load_exceptions(policy_path)
+    if policy_path is None and environment.get("DHI_POLICY"):
+        policy_path = Path(environment["DHI_POLICY"])
+    exceptions = _load_exceptions(policy_path) if policy_path else []
     today = today or date.today()
     build_args = {
         name: required(environment, name)
@@ -260,7 +262,8 @@ def check_dhi(
     try:
         references = image_references(text, build_args)
         for reference in references:
-            if reference.image.startswith("dhi.io/"):
+            # scratch is the empty image: there is nothing to harden.
+            if reference.image.startswith(DHI_PREFIXES) or reference.image == "scratch":
                 continue
             exception = next(
                 (
@@ -292,6 +295,15 @@ def check_dhi(
                 f"Target: `{target}`. Findings: {len(findings)}. "
                 f"Approved exceptions: {len(approved)}.\n"
             )
+            if findings:
+                summary.write(
+                    "\n> [!WARNING]\n> **Not Docker Hardened Images.** "
+                    "Please move to `dhi.io/...`:\n"
+                )
+                for finding in findings:
+                    # Dockerfile text must not leave the code span.
+                    text = " ".join(finding.replace("`", "'").split())
+                    summary.write(f"> - `{text}`\n")
     if findings:
         for finding in findings:
             print(f"::warning::{escape_workflow_command('DHI: ' + finding)}")
